@@ -42,7 +42,11 @@ SOURCES = {
     'scifact_qrels': ('BeIR/scifact-qrels', '2938d17dc3b09882fdb8c12bbbe2e2dc0e75a029', 'test.tsv'),
 }
 MODEL = ('minishlab/potion-code-16M-v2', 'e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b')
-METHODS = ['ams-find', 'ams-semantic', 'ams-hybrid', 'semble-bm25', 'semble-hybrid']
+LEXICAL_METHODS = ['exact-phrase', 'keyword-and', 'keyword-coverage', 'bm25-document']
+METHODS = LEXICAL_METHODS + ['ams-find', 'ams-semantic', 'ams-hybrid', 'semble-bm25', 'semble-hybrid']
+WORDS = re.compile(r'\w+')
+# English function/question words only; retain negation, numbers and technical terms.
+STOPWORDS = set('a an and are as at be been being by can could did do does for from had has have how i if in into is it its me my of on or our should than that the their them then there these they this those to was we were what when where which who why will with would you your s t'.split())
 DIALOG_ID = re.compile(r'D(\d+):(\d+)')
 
 
@@ -123,6 +127,42 @@ def scifact(work, provenance):
     return [{'documents': documents, 'queries': cases}], {'source_queries': len(queries), 'task': 'Full scientific-paper corpus; only queries with official test qrels.'}
 
 
+def lexical_index(documents):
+    keys = sorted(documents)
+    db = sqlite3.connect(':memory:')
+    db.execute("CREATE VIRTUAL TABLE documents USING fts5(title, body, tokenize='porter unicode61')")
+    texts = {}; terms = {}
+    for number,key in enumerate(keys,1):
+        document = documents[key]
+        text = document['title']+'\n'+document['text']
+        texts[key] = ' '.join(text.casefold().split())
+        terms[key] = set(WORDS.findall(text.casefold()))
+        db.execute('INSERT INTO documents(rowid,title,body) VALUES(?,?,?)',
+                   (number,document['title'],document['text']))
+    db.commit()
+    return db,keys,texts,terms
+
+
+def lexical_orders(query, index):
+    db,keys,texts,terms = index
+    phrase = ' '.join(query.casefold().split())
+    occurrences = {key:text.count(phrase) for key,text in texts.items()} if phrase else {}
+    words = set(WORDS.findall(query.casefold()))-STOPWORDS
+    coverage = {key:len(words & present) for key,present in terms.items()}
+    expression = ' OR '.join('"'+word+'"' for word in sorted(words))
+    bm25 = db.execute(
+        'SELECT rowid FROM documents WHERE documents MATCH ? ORDER BY bm25(documents,2.0,1.0),rowid LIMIT 10',
+        (expression,)) if expression else []
+    return {
+        'exact-phrase': sorted((key for key in keys if occurrences.get(key,0)>0),
+                               key=lambda key:(-occurrences[key],key))[:10],
+        'keyword-and': [key for key in keys if words and words<=terms[key]][:10],
+        'keyword-coverage': sorted((key for key in keys if coverage[key]>0),
+                                    key=lambda key:(-coverage[key],key))[:10],
+        'bm25-document': [keys[row[0]-1] for row in bm25],
+    }
+
+
 def score(order, gold):
     assert gold and all(value>0 for value in gold.values())
     assert len(order)==len(set(order))
@@ -178,9 +218,12 @@ def evaluate_group(group, binary, model, workspace):
     assert len(lookup)==len(group['documents'])
     index = SembleIndex.from_path(markdown,content=ContentType.DOCS,model_path=str(model))
     assert index.stats.indexed_files==len(group['documents'])
+    lexical = lexical_index(group['documents'])
     results = {method: [] for method in METHODS}
     for case in group['queries']:
         assert case['query'].strip() and set(case['gold'])<=set(group['documents'])
+        for method,order in lexical_orders(case['query'],lexical).items():
+            results[method].append({'length':bucket(case['query']),'metrics':score(order,case['gold'])})
         for method,verb,flags in [('ams-find','find',[]),('ams-semantic','ask',['--model',str(model),'--semantic-only']),('ams-hybrid','ask',['--model',str(model)])]:
             hits = command(binary,database,env,verb,case['query'],'-n','10',*flags)
             order = [lookup[hit['id']] for hit in hits]
@@ -193,6 +236,7 @@ def evaluate_group(group, binary, model, workspace):
                     order.append(key); seen.add(key)
                 if len(order)==10: break
             results[method].append({'length':bucket(case['query']),'metrics':score(order,case['gold'])})
+    lexical[0].close()
     return results, len(index.chunks)
 
 
@@ -201,7 +245,7 @@ def markdown_report(report):
              f"Run: {report['run_utc']}. ams binary SHA-256: `{report['ams_sha256']}`.", '',
              f"Model: `{MODEL[0]}` at `{MODEL[1]}`. All inference is local Model2Vec; no generated answers or LLM judge.", '',
              'Ranking quality only: fresh ams CLI calls and warm Semble API calls are not a fair latency comparison.', '',
-             '## Environment', '', ', '.join(f'{name} {version}' for name,version in report['versions'].items()), '', '## Dataset provenance', '']
+             '## Environment', '', ', '.join(f'{name} {version}' for name,version in report['versions'].items())+f", SQLite {report['sqlite_version']}", '', '## Dataset provenance', '']
     for source in report['sources'].values():
         lines.append(f"- [{source['repository']}](https://huggingface.co/datasets/{source['repository']}) at `{source['revision']}`; `{source['file']}` SHA-256 `{source['sha256']}`.")
     for name,dataset in report['datasets'].items():
@@ -218,6 +262,7 @@ def markdown_report(report):
             if key!='all': lines.append(f"| {key} | {value['queries']} | {value['mrr_at_10']:.4f} | {value['recall_at_10']:.4f} |")
     lines.extend([
         '', '## Limits', '',
+        'Exact-phrase is a case-folded literal substring after whitespace normalization, ranked by occurrence count. Keyword AND requires all non-stopword tokens; coverage ranks distinct matched query tokens, not repeated hits. Ties use public document IDs. Standalone document BM25 uses SQLite FTS5 porter/unicode61, OR query terms, title/body weights 2:1, and BM25-score/document-ID order. See the methodology for limitations.', '',
         'LoCoMo is evidence-session retrieval on the community HF test split, not official QA accuracy. Supplied image captions are text inputs; answers, evidence annotations, generated summaries and observations are never indexed. SciFact measures claims-to-paper retrieval, not coding-session refinding.', '',
         'Semble uses docs mode with code reranking disabled, its default 512-token encoding policy, and all chunks before session deduplication. Both products retain their own preprocessing/chunking. These are not Semble code-span leaderboard scores.', '',
         'Length buckets are observational, not paired rewrites or a causal test of word count. Very small buckets are not reliable quality estimates; inspect the query counts before comparing them.', '',
@@ -241,6 +286,7 @@ def main():
     binary = args.ams.resolve()
     model = Path(snapshot_download(MODEL[0],revision=MODEL[1],allow_patterns=['config.json','tokenizer.json','model.safetensors'],cache_dir=work/'hub'))
     report = {'run_utc':datetime.now(timezone.utc).isoformat(),'ams_sha256':sha(binary),'runner_sha256':sha(Path(__file__)),
+              'sqlite_version':sqlite3.sqlite_version,
               'versions':{name:importlib.metadata.version(name) for name in ['semble','model2vec','numpy','pyarrow','huggingface-hub']},
               'model':{'repository':MODEL[0],'revision':MODEL[1],'assets':{p.name:sha(p) for p in sorted(model.iterdir()) if p.is_file()}},'sources':{},'datasets':{}}
     loaders = {'locomo':locomo,'scifact':scifact}

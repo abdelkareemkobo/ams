@@ -2,7 +2,7 @@
 
 Generated from pinned public Hugging Face data only. No private sessions or query sets.
 
-Run: 2026-11-15T13:46:45.155082+00:00. ams binary SHA-256: `6c8e56cce6f29335425e3515eb50b79c644bbbe7ee70426609a00a5316e573b1`.
+Run: 2026-11-15T14:00:59.988005+00:00. ams binary SHA-256: `6c8e56cce6f29335425e3515eb50b79c644bbbe7ee70426609a00a5316e573b1`.
 
 Model: `minishlab/potion-code-16M-v2` at `e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b`. All inference is local Model2Vec; no generated answers or LLM judge.
 
@@ -10,7 +10,7 @@ Ranking quality only: fresh ams CLI calls and warm Semble API calls are not a fa
 
 ## Environment
 
-semble 0.7.1, model2vec 0.10.0, numpy 2.5.4, pyarrow 26.0.1, huggingface-hub 2.4.0
+semble 0.7.1, model2vec 0.10.0, numpy 2.5.4, pyarrow 26.0.1, huggingface-hub 2.4.0, SQLite 3.50.4
 
 ## Dataset provenance
 
@@ -30,6 +30,10 @@ Normalized combined/zero-padded evidence entries: 4.
 
 | Method | MRR@10 | nDCG@10 | Recall@10 | Hit@1 | Hit@10 |
 |---|---:|---:|---:|---:|---:|
+| exact-phrase | 0.0000 | 0.0000 | 0.0000 | 0.0% | 0.0% |
+| keyword-and | 0.1255 | 0.1203 | 0.1233 | 12.2% | 13.5% |
+| keyword-coverage | 0.6777 | 0.7077 | 0.8840 | 55.1% | 94.6% |
+| bm25-document | 0.7099 | 0.7379 | 0.8947 | 59.6% | 95.2% |
 | ams-find | 0.0785 | 0.0703 | 0.0688 | 7.7% | 8.0% |
 | ams-semantic | 0.5125 | 0.5687 | 0.8024 | 36.2% | 86.5% |
 | ams-hybrid | 0.7280 | 0.7515 | 0.9016 | 60.9% | 95.8% |
@@ -53,6 +57,10 @@ Full scientific-paper corpus; only queries with official test qrels.
 
 | Method | MRR@10 | nDCG@10 | Recall@10 | Hit@1 | Hit@10 |
 |---|---:|---:|---:|---:|---:|
+| exact-phrase | 0.0000 | 0.0000 | 0.0000 | 0.0% | 0.0% |
+| keyword-and | 0.0267 | 0.0246 | 0.0242 | 2.7% | 2.7% |
+| keyword-coverage | 0.4820 | 0.5130 | 0.6440 | 40.0% | 66.7% |
+| bm25-document | 0.6555 | 0.6888 | 0.8128 | 56.7% | 83.3% |
 | ams-find | 0.0200 | 0.0180 | 0.0175 | 2.0% | 2.0% |
 | ams-semantic | 0.4590 | 0.4836 | 0.5921 | 38.0% | 61.0% |
 | ams-hybrid | 0.6326 | 0.6596 | 0.7651 | 56.0% | 78.3% |
@@ -68,6 +76,8 @@ Full scientific-paper corpus; only queries with official test qrels.
 | long_13_plus | 129 | 0.6421 | 0.8222 |
 
 ## Limits
+
+Exact-phrase is a case-folded literal substring after whitespace normalization, ranked by occurrence count. Keyword AND requires all non-stopword tokens; coverage ranks distinct matched query tokens, not repeated hits. Ties use public document IDs. Standalone document BM25 uses SQLite FTS5 porter/unicode61, OR query terms, title/body weights 2:1, and BM25-score/document-ID order. See the methodology for limitations.
 
 LoCoMo is evidence-session retrieval on the community HF test split, not official QA accuracy. Supplied image captions are text inputs; answers, evidence annotations, generated summaries and observations are never indexed. SciFact measures claims-to-paper retrieval, not coding-session refinding.
 

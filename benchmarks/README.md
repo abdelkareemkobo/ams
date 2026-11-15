@@ -2,6 +2,8 @@
 
 [Measured results](results.md) compare the real ams CLI with Semble docs-mode retrieval using the same static Model2Vec model. This is ranking evaluation, not answer generation or a latency leaderboard.
 
+The report includes standalone lexical controls, not just the two hybrid systems. Current point estimates favor ams hybrid on LoCoMo, but standalone full-document BM25 leads every reported metric on SciFact. There is no universal winner across these retrieval tasks.
+
 The earlier local experiments used private sessions. No Hugging Face dataset had been evaluated in those experiments: LoCoMo, LongMemEval, SciFact and NFCorpus were recommendations. This public benchmark evaluates **LoCoMo and SciFact**; it does not publish or reuse the private corpus, its queries, or its labels.
 
 ## Reproduce
@@ -34,10 +36,18 @@ LoCoMo is **not** an official LoCoMo QA score, and this mirror's test split is n
 
 ## Methods and metrics
 
+- **exact-phrase:** case-fold the entire query and source title/body, collapse whitespace, and require the resulting literal substring, including punctuation. Rank by occurrence count, then public document ID. This is fixed-string matching, not stemming or a bag of words.
+- **keyword-and:** require every distinct non-stopword query token anywhere in the title/body. Tokens are Unicode `\w+`, case-folded, without stemming. All matches tie and use public document-ID order.
+- **keyword-coverage:** rank by the number of distinct non-stopword query tokens matched, not repeated occurrences. Discard zero-overlap documents; ties use public document-ID order.
+- **bm25-document:** independent SQLite FTS5 BM25 over whole documents, using `porter unicode61` English stemming and title/body weights 2:1. Non-stopword query terms are OR-ed; rank by BM25 score, then public document ID. The report records the SQLite version. No embedding score is used.
 - **ams-find:** literal all-query-words matching; included as a lexical baseline, not an appropriate interface for full questions.
 - **ams-semantic:** actual `ask --semantic-only`.
 - **ams-hybrid:** actual `ask`, with the shipped passage ranking and session grouping.
 - **semble-bm25 / semble-hybrid:** actual Semble 0.7.1 library, `ContentType.DOCS`, `rerank=False`, with BM25-only or automatic hybrid weighting. Fetch all passage candidates, then deduplicate by the best-ranked passage per document. This is not default top-ten-chunk CLI behavior.
+
+The fixed English stopword list is in `public.py`; negation, numbers, and technical terms are retained. These standalone controls use only the same public titles/bodies as the other methods. Exact matching is deliberately strict, and Boolean/coverage metrics depend on the declared tie rules; do not mistake them for semantic rankers.
+
+`bm25-document` and `semble-bm25` are different baselines: full-document, stemmed SQLite BM25 versus Semble's own passage/tokenization pipeline. BM25 results depend on corpus granularity, tokenization, stemming, and field weights, not just the scoring formula.
 
 All embedding inference uses pinned `minishlab/potion-code-16M-v2` assets locally. Semble's Python Model2Vec encoder retains its default 512-token limit; ams retains its own preprocessing and input policy. Metadata/body come from public source documents. No transformer, cross-encoder, hosted inference, query expansion, or LLM judge is used.
 

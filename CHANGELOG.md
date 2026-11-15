@@ -10,6 +10,7 @@
 - Add schema 3 shared passages and lexical indexes; preserve valid vectors during backfill and invalidate evidence when session content or project changes.
 - Keep local experiments and private session data out of published source and package contents; retain synthetic fixtures and product regression coverage.
 - Add a public-only retrieval benchmark for pinned Hugging Face LoCoMo and SciFact data, with isolated catalogs, actual CLI/Semble comparisons, query-length metrics, and aggregate-only publication.
+- Extend public benchmarks with independent full-document BM25, exact-phrase, keyword-AND, and distinct-keyword-coverage controls, with explicit normalization and tie-breaking policies.
 
 ## 0.1.1
 
