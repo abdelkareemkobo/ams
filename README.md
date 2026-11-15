@@ -1,8 +1,6 @@
 <p align="center">
-  <img src="assets/logo.svg" width="680" alt="ams — أمس, yesterday in Arabic">
+  <img src="assets/logo.svg" width="680" alt="ams — أمس: find and resume coding-agent sessions">
 </p>
-
-<p align="center"><strong>Search coding-agent history. Resume in the original agent.</strong></p>
 
 <p align="center">
   <a href="https://github.com/abdelkareemkobo/ams/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-14b8a6?style=flat-square" alt="MIT license"></a>
