@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" width="680" alt="ams — أمس: find and resume coding-agent sessions">
+  <img src="assets/wordmark.svg" width="680" alt="ams — أمس: find and resume coding-agent sessions">
 </p>
 
 <p align="center">
