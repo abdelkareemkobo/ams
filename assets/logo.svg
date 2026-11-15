@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 286" role="img" aria-labelledby="title description">
+  <title id="title">ams — أمس</title>
+  <desc id="description">The ams wordmark in colored ASCII lettering. أمس means yesterday in Arabic.</desc>
+  <style>
+    :root { --accent: #0d9488; --c1: #2563eb; --c2: #7c3aed; --muted: #64748b; }
+    @media (prefers-color-scheme: dark) {
+      :root { --accent: #2dd4bf; --c1: #60a5fa; --c2: #a78bfa; --muted: #94a3b8; }
+    }
+    .ascii { font-family: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 68px; font-weight: 700; }
+    .caption { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 15px; letter-spacing: 3px; fill: var(--muted); }
+  </style>
+  <g class="ascii" xml:space="preserve" text-anchor="middle">
+    <text x="500" y="71" fill="var(--accent)">   __ _ _ __ ___  ___ </text>
+    <text x="500" y="127" fill="var(--c1)">  / _` | '_ ` _ \/ __|</text>
+    <text x="500" y="183" fill="var(--c2)"> | (_| | | | | | \__ \</text>
+    <text x="500" y="239" fill="var(--accent)">  \__,_|_| |_| |_|___/</text>
+  </g>
+  <text x="500" y="279" text-anchor="middle" class="caption">LOCAL SESSION SEARCH · ORIGINAL AGENTS</text>
+</svg>

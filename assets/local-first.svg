@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 328" role="img" aria-labelledby="title description">
+  <title id="title">Five agent stores, one local workspace</title>
+  <desc id="description">A laptop outline contains Claude Code, Codex, OMP, Pi and OpenCode, with ams, private SQLite, BM25 and Model2Vec running on the same machine. This is an architecture illustration, not a screenshot.</desc>
+  <style>
+    :root { --fg: #1e293b; --muted: #64748b; --border: #94a3b8; --accent: #0d9488; --c1: #2563eb; --c2: #7c3aed; }
+    @media (prefers-color-scheme: dark) {
+      :root { --fg: #e2e8f0; --muted: #94a3b8; --border: #475569; --accent: #2dd4bf; --c1: #60a5fa; --c2: #a78bfa; }
+    }
+    text { font-family: ui-sans-serif, system-ui, sans-serif; fill: var(--fg); }
+    .label { font-size: 13px; letter-spacing: 2px; fill: var(--muted); }
+    .agent { font-size: 18px; font-weight: 600; }
+    .detail { font-size: 17px; fill: var(--muted); }
+  </style>
+  <rect x="44" y="20" width="912" height="229" rx="20" fill="none" stroke="var(--border)" stroke-width="2"/>
+  <text x="74" y="56" class="label">YOUR MACHINE</text>
+  <text x="926" y="56" text-anchor="end" class="label">NO HOSTED INFERENCE</text>
+  <g fill="none" stroke="var(--border)" stroke-width="1.2">
+    <rect x="74" y="80" width="158" height="48" rx="12"/>
+    <rect x="247" y="80" width="158" height="48" rx="12"/>
+    <rect x="420" y="80" width="158" height="48" rx="12"/>
+    <rect x="593" y="80" width="158" height="48" rx="12"/>
+    <rect x="766" y="80" width="158" height="48" rx="12"/>
+  </g>
+  <g text-anchor="middle" class="agent">
+    <text x="153" y="111">Claude Code</text>
+    <text x="326" y="111">Codex</text>
+    <text x="499" y="111">OMP</text>
+    <text x="672" y="111">Pi</text>
+    <text x="845" y="111">OpenCode</text>
+  </g>
+  <text x="500" y="178" text-anchor="middle" font-family="ui-monospace, monospace" font-size="36" font-weight="700" style="fill:var(--accent)">ams</text>
+  <text x="500" y="213" text-anchor="middle" class="detail">Private SQLite · BM25 · Model2Vec</text>
+  <path d="M22 263h956l-35 29H57z" fill="none" stroke="var(--border)" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M423 263h154l-9 9H432z" fill="none" stroke="var(--border)" stroke-width="1.5"/>
+  <text x="500" y="323" text-anchor="middle" font-size="15" style="fill:var(--muted)">Read source histories. Index locally. Resume in the original agent.</text>
+</svg>

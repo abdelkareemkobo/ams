@@ -1,109 +1,143 @@
-```text
-   __ _ _ __ ___  ___
-  / _` | '_ ` _ \/ __|
- | (_| | | | | | \__ \
-  \__,_|_| |_| |_|___/
-```
+<p align="center">
+  <img src="assets/logo.svg" width="680" alt="ams — أمس, yesterday in Arabic">
+</p>
 
-# ams (أمس)
+<p align="center"><strong>Search coding-agent history. Resume in the original agent.</strong></p>
 
-A Rust CLI for finding old coding-agent sessions and opening them in the original agent. It searches Claude Code, Codex, OMP, Pi and OpenCode stores.
+<p align="center">
+  <a href="https://github.com/abdelkareemkobo/ams/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-14b8a6?style=flat-square" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/Rust-1.88%2B-f97316?style=flat-square" alt="Rust 1.88 or later">
+  <img src="https://img.shields.io/badge/inference-local-8b5cf6?style=flat-square" alt="Local inference">
+</p>
 
-أمس means "yesterday" in Arabic.
+<p align="center">
+  <a href="#quick-start">Quick start</a> · <a href="#search-and-resume">Commands</a> · <a href="#supported-agents">Agents</a> · <a href="#public-retrieval-benchmarks">Benchmarks</a> · <a href="#privacy">Privacy</a>
+</p>
 
-## Install
+**ams** (أمس, “yesterday” in Arabic) is a Rust CLI for searching Claude Code, Codex, OMP, Pi, and OpenCode sessions. Use exact words or describe what you remember; inspect the supporting passage, then reopen the session in its original agent and project.
 
-Requires Rust 1.88+. Tested on Linux. The interactive picker also needs [fzf](https://github.com/junegunn/fzf#installation).
+## See what matched
+
+[![Actual ams semantic picker, showing five ranked sessions and the highlighted passage supporting the first result](assets/picker.png)](assets/picker.png)
+
+*Real `ams` + `fzf`, not a mockup. Eight synthetic sessions across Codex, OMP, and Pi; no personal histories. Captured from a real PTY through xterm.js, not a web interface shipped with ams.*
+
+The right pane shows the winning passage, highlighted supporting excerpt, cosine similarity, matched words, and the BM25/Model2Vec blend. These are retrieval evidence—not confidence percentages or token-level explanations.
+
+## Quick start
+
+Requires **Rust 1.88+**. Tested on Linux. The interactive picker also needs [fzf](https://github.com/junegunn/fzf#installation).
 
 ```sh
 cargo install --git https://github.com/abdelkareemkobo/ams --locked
+
+ams find "connection pool"     # word search; first search builds the local catalog
+ams embed                      # download the static model and index session passages
+ams pick --semantic --resume    # search by meaning; Enter resumes the selected session
 ```
 
-For a build without embedding support, add `--no-default-features`.
+After new sessions arrive, run `ams scan` for word search and `ams embed` for meaning search. Ordinary word search never loads a model. For a build without embedding support, install with `--no-default-features`.
 
-## Usage
+## Search and resume
 
-```sh
-ams find "connection pool"       # search words in session text and metadata
-ams pick                        # search interactively, with previews
-ams pick "connection pool" --resume
-ams resume SESSION_ID           # open in the original agent and project
-ams show SESSION_ID             # full path, metadata and a preview
-ams scan                        # update the index
-```
+| You want to… | Command | Behavior |
+|:---|:---|:---|
+| Find distinctive words | `ams find "connection pool"` | Every whole word must match; word order does not matter |
+| Describe a remembered discussion | `ams ask "requests waiting for database connections"` | BM25 + local Model2Vec retrieval; returns sessions, not generated answers |
+| Browse supporting passages | `ams pick --semantic` | Live ranking, highlighted evidence, and a preview |
+| Search without word scoring | `ams ask "expiring logins" --semantic-only` | Model2Vec similarity alone |
+| Open a session directly | `ams resume SESSION_ID` | Launch the original agent in its project directory |
+| Inspect before opening | `ams show SESSION_ID` | Path, metadata, and conversation preview |
+| Refresh the catalog | `ams scan` | Discover new and changed sessions |
+| Check detected stores | `ams doctor` | Show detected roots and their availability |
 
-The first search builds a local index. After that, run `ams scan` to pick up new sessions, or use `ams --refresh find "query"`.
+In the picker: **Enter** returns the ID · **Ctrl-R** resumes · **Esc** cancels. Add `--resume` to make Enter resume too. The same keys work with `find --pick` and `ask --pick`.
 
-`find` matches whole words, in any order. Every query word must appear in the title, readable conversation text, project path or native ID. It does not do substring or typo matching.
+The picker searches the full index as you type, not just visible titles, and shows up to 100 matches. Use `--format codex` to restrict an agent, `--details` for paths and excerpts, or `--json` for scripts. Session IDs accept unique prefixes. Use `ams --refresh find "query"` to refresh before searching.
 
-The picker searches the full index as you type, not just the titles on screen. Enter returns the selected ID; Ctrl-R resumes it in the original agent and project directory; Esc cancels. `pick --resume` makes Enter resume too. These keys also work in `find --pick` and `ask --pick`. It shows up to 100 matches for each query.
+`find` matches whole words in readable conversation text, titles, project paths, or native IDs; it does not do substring or typo matching. Use distinctive words with `find`, or a question/detailed description with `ask`. Check the excerpt before resuming, especially for conditions such as “without” or “instead of”.
 
-Use `--format codex` to restrict an agent, `--details` for paths and excerpts, or `--json` for scripts. Session IDs accept unique prefixes.
+## Local by design
 
-## Search by meaning
+<p align="center"><img src="assets/local-first.svg" width="900" alt="Five agent stores on your machine, indexed locally with SQLite, BM25, and Model2Vec; sessions resume in their original agents"></p>
 
-`find` matches words. `ask` combines word search with Model2Vec similarity, so it can find a discussion without the exact wording. It returns sessions, not generated answers.
+Hybrid search ranks cleaned conversation passages using **BM25 + Model2Vec**, then groups them into sessions. Titles, project names, Unicode words, and split code identifiers provide word-search context. The preview uses the winning ranked passage—not the opening messages or a different semantic-only result.
 
-Use a few distinctive words with `find`, or a question/detailed description with `ask`. Check the supporting excerpt before resuming, especially when the query includes conditions such as "without" or "instead of".
+The default is [minishlab/potion-code-16M-v2](https://huggingface.co/minishlab/potion-code-16M-v2), through [model2vec-rs](https://github.com/MinishLab/model2vec-rs): **256-dimensional vectors**, about **32.5 MB of FP16 weights**, and local inference. No transformer, hosted reranker, or generated query expansion. The initial model download uses Hugging Face; cached models and local model directories work offline.
 
-```sh
-ams embed                                    # fetch static model assets and build local indexes
-ams ask "where we debugged expiring logins"
-ams ask "expiring logins" --pick              # browse those results interactively
-ams pick --semantic                          # meaning search as you type
-```
+<details>
+<summary><strong>Choose Blink, another model, or inspect ranking evidence</strong></summary>
 
-Hybrid search ranks cleaned passages using BM25 and Model2Vec, then groups them into sessions. Titles, project names, Unicode words, and split code identifiers provide word-search context. `ask --semantic-only` uses embedding similarity alone.
-
-The picker highlights a verbatim supporting excerpt from the winning ranked passage, not the opening messages or an unrelated semantic-only winner. It shows cosine similarity, the lexical/Model2Vec blend, BM25 evidence, and matched words from the passage/topic/project. Excerpt selection uses the same word/meaning balance without changing session ranking. Scores are not confidence percentages, and highlighting is not token-level attribution.
-
-`semantic_match.title_match` identifies a title hit; `chunk` is a zero-based position in the cleaned chunk stream. A session need not have a title chunk.
-Hybrid JSON evidence is in `semantic_match.hybrid`: `score`, `semantic_weight`, `lexical_score`, and `matched_terms`. Pure semantic results omit this object.
-
-
-Ordinary search never loads a model. Meaning search defaults to [potion-code-16M-v2](https://huggingface.co/minishlab/potion-code-16M-v2), through [model2vec-rs](https://github.com/MinishLab/model2vec-rs): 256-dimensional vectors and about 32.5 MB of FP16 weights. Inference is fully local, without a transformer, hosted reranker, or generated query expansion.
-
-For another model, including a multilingual one, use the same `--model` value when indexing and searching:
-
-```sh
-ams embed --model /path/to/model
-ams ask "an old conversation" --model /path/to/model
-```
-
-[`blink-8M`](https://huggingface.co/minishlab/blink-8M) is also supported:
+Use the same `--model` value when indexing and searching. [Blink-8M](https://huggingface.co/minishlab/blink-8M) is supported explicitly:
 
 ```sh
 ams embed --model minishlab/blink-8M
 ams ask "expiring logins" --model minishlab/blink-8M --pick
-# Ctrl-R resumes the selected session; Enter returns its ID.
 ams pick --semantic --model minishlab/blink-8M --resume
+
+# A local model directory works too.
+ams embed --model /path/to/model
+ams ask "an old conversation" --model /path/to/model
 ```
 
-Model indexes are separate. Switching models requires an `embed` for that model; Potion/Blink vectors are not reused as code-model vectors. Existing models remain available through an explicit `--model`.
+Model indexes are separate. Switching models requires `embed` for that model; vectors from one model are not reused for another. The default is trained for code retrieval; multilingual semantic quality is not guaranteed.
 
-The default model is trained for code retrieval; multilingual semantic quality is not guaranteed. History is embedded in overlapping chunks, not just session titles. After scanning changed sessions, run `ams embed` again. Unchanged vectors and lexical chunks are skipped; stale indexes are rejected.
+The highlighted excerpt is verbatim text from the winning passage. Excerpt selection uses the same word/meaning balance without changing session ranking. In JSON, `semantic_match.title_match` identifies a title hit, and `chunk` is a zero-based position in the cleaned chunk stream; a session need not have a title chunk. Hybrid evidence is in `semantic_match.hybrid`: `score`, `semantic_weight`, `lexical_score`, and `matched_terms`. Pure semantic results omit that object.
+
+Hub downloads honor `HF_HUB_CACHE`, then `HF_HOME/hub`, otherwise `$XDG_CACHE_HOME/huggingface/hub` or `~/.cache/huggingface/hub`.
+
+</details>
+
+<details>
+<summary><strong>Chunking, harness cleanup, and existing indexes</strong></summary>
+
+History is embedded in overlapping passages of 1,800 characters with 200-character overlap—not just titles. After scanning changed sessions, run `ams embed` again. Unchanged vectors and lexical chunks are skipped; stale indexes are rejected.
 
 Semantic input excludes balanced harness containers such as `<environment_context>`, `<skill>`, and `<INSTRUCTIONS>` outside fenced code. Unclosed containers, code examples, and unknown XML are preserved. XML-looking or generic harness titles are not embedded as separate topics. Raw conversation text, literal `find`, native titles, and migration are unchanged.
 
-After upgrading, run `ams embed` to index the new default, or `ams embed --model YOUR_EXISTING_MODEL` to retain your model. Catalog schema 3 adds a shared chunk/lexical index and preserves existing vectors. Backfilling it with an unchanged model/text policy reports `indexed: 0` and a positive `lexical_indexed`; it does not recompute embeddings. Older raw-text-policy vectors still require rebuilding. Chunk size remains 1,800 characters with 200-character overlap.
+After upgrading, run `ams embed` to index the new default, or `ams embed --model YOUR_EXISTING_MODEL` to retain your model. Catalog schema 3 adds a shared chunk/lexical index and preserves valid existing vectors. Backfilling with an unchanged model/text policy reports `indexed: 0` and a positive `lexical_indexed`; it does not recompute embeddings. Older raw-text-policy vectors require rebuilding.
 
-Hub downloads honor `HF_HUB_CACHE`, then `HF_HOME/hub`, otherwise `$XDG_CACHE_HOME/huggingface/hub` or `~/.cache/huggingface/hub`. Cached models and local model directories work offline.
+</details>
 
-## Supported stores
+## Supported agents
 
-| Agent | Default location |
-|---|---|
-| Claude Code | `~/.claude/projects` |
-| Codex | `~/.codex/sessions` and `archived_sessions` |
-| OMP | `~/.omp/agent/sessions` and named profiles |
-| Pi | `~/.pi/agent/sessions` |
-| OpenCode | `~/.local/share/opencode`, including live legacy/v2 databases |
+| Agent | Default history location | Search + native resume | Migration target |
+|:---|:---|:---:|:---|
+| **Claude Code** | `~/.claude/projects` | Yes | No |
+| **Codex** | `~/.codex/sessions` + `archived_sessions` | Yes | Native |
+| **OMP** | `~/.omp/agent/sessions` + named profiles | Yes | Native |
+| **Pi** | `~/.pi/agent/sessions` | Yes | Native |
+| **OpenCode** | `~/.local/share/opencode` | Yes, for live stores | 1.17.20 import bundle |
 
-Native environment overrides are respected. `ams doctor` lists the detected roots. OpenCode databases are read-only; exported JSON bundles are also searchable, but must be imported before they can be resumed.
+Native environment overrides are respected. OpenCode legacy/v2 databases are read-only; exported JSON bundles are searchable but must be imported before resuming. Search includes older history still stored in journals; migration uses active history instead.
 
-Search includes older history still stored in journals. Migration uses the active history instead.
+## Public retrieval benchmarks
 
-## Other roots and scripts
+**Ranking quality, not just speed.** The public benchmark uses pinned Hugging Face datasets, real CLI runs, and short/long query breakdowns. No personal sessions or private query sets are published.
+
+| Retrieval method | LoCoMo MRR@10 ↑ | SciFact MRR@10 ↑ |
+|:---|---:|---:|
+| **ams hybrid · BM25 + Model2Vec** | **0.7280** | 0.6326 |
+| Full-document BM25 | 0.7099 | **0.6555** |
+| Semble BM25 | 0.6830 | 0.6145 |
+| Semble hybrid | 0.6584 | 0.5624 |
+
+LoCoMo: 312 questions over two conversations. SciFact: 300 queries over all 5,183 documents. These are point estimates on those samples—not a universal win: document BM25 leads SciFact.
+
+[**Full results →**](benchmarks/results.md) · [**Datasets, methodology, and reproduction →**](benchmarks/README.md)
+
+The full report also includes literal phrase search, all-keyword matching, keyword coverage, `ams find`, and Model2Vec-only retrieval. Only the runner, methodology, and aggregate results are public; raw data stays in ignored local storage.
+
+## Privacy
+
+**Your catalog contains conversation text, including any credentials pasted into ordinary messages. Keep it out of Git and do not share it.** New catalog files have mode `0600` on Unix. `show` and JSON output may include excerpts.
+
+Tool arguments, tool results, private thinking, and agent configuration are not indexed. This is **not secret redaction**. Native session files are not modified. Unavailable stores retain their last indexed locations, marked `unavailable`; confirmed deleted files are removed from search.
+
+Keep private histories, query sets, and local evaluation tools under the ignored `benchmark-local/` directory. Native transcript formats and local agent stores are ignored; only named synthetic adapter fixtures are exempt. The screenshot above uses synthetic sessions only. Cargo packages include production source, manifests, and public documentation—not local evaluation data. Ignore rules do not remove already committed files and can be bypassed with `git add -f`.
+
+<details>
+<summary><strong>Additional roots, isolated catalogs, and scripting</strong></summary>
 
 ```sh
 ams scan --root omp=/backup/omp/agent/sessions
@@ -112,49 +146,36 @@ ams roots remove omp=/backup/omp/agent/sessions
 ams find "oauth" --json | jq -r '.[] | [.id, .format, .path] | @tsv'
 ams --jobs 8 scan
 ams completions zsh
-```
 
-Added roots persist. Removing a root only removes its index entries, not its files. For an isolated catalog:
-
-```sh
+# Use a separate catalog without adding the default stores.
 ams --db /tmp/ams.sqlite3 scan --no-defaults --root pi=/archive/pi/sessions
 ```
 
-`--no-defaults` skips adding default stores; previously registered roots remain active. The default catalog is `$XDG_STATE_HOME/ams/catalog.sqlite3`, or `~/.local/state/ams/catalog.sqlite3`. Override it with `--db` or `AMS_DB`.
+Added roots persist. Removing a root removes its index entries, not its files. `--no-defaults` skips adding default stores; previously registered roots remain active.
 
-## Privacy
+The default catalog is `$XDG_STATE_HOME/ams/catalog.sqlite3`, or `~/.local/state/ams/catalog.sqlite3`. Override it with `--db` or `AMS_DB`.
 
-The catalog contains conversation text, including anything sensitive you pasted into a session. Keep it out of Git and do not share it. New catalog files have mode `0600` on Unix.
+</details>
 
-Tool arguments, tool results, private thinking and agent configuration are not indexed. This is not secret redaction: ordinary messages can still contain credentials. `show` and JSON output may include excerpts.
+<details>
+<summary><strong>Optional migration between agents</strong></summary>
 
-Keep private histories, query sets, and local evaluation tools under the ignored `benchmark-local/` directory, never in published source or examples. Native transcript formats and local agent stores are ignored; only the named synthetic adapter fixtures are exempt. Cargo packages include only production source, manifests, and public documentation. Ignore rules do not remove files already committed and can be bypassed with `git add -f`.
-
-Native session files are not modified. Unavailable stores keep their last indexed locations, marked `unavailable`; confirmed deleted files are removed from search.
-
-## Migration
-
-Migration is optional. Sources are never deleted, including when using the `mv` alias.
+Migration is optional. Sources are never deleted, including with the `mv` alias. Existing files are never overwritten.
 
 ```sh
 ams transfer SESSION_ID --to pi --dry-run
 ams transfer SESSION_ID --to codex --home /tmp/codex-home --cwd "$PWD"
 ams transfer SESSION_ID --to omp --strict --dry-run
-```
-
-Native targets are OMP, Pi and Codex. `--home` means the target agent's native home, not the user's home directory. Existing files are never overwritten. Losses are listed in the JSON manifest; `--strict` rejects any loss before installation, including discarded timing or model metadata.
-
-Claude is readable but not a target. Live OpenCode migration requires a native export first. OpenCode output is a **1.17.20 import bundle**, not a validated v2 artifact:
-
-```sh
 ams transfer SESSION_ID --to opencode --output /tmp/import.json
 ```
 
+Native targets are OMP, Pi, and Codex. `--home` is the target agent's native home, not the user's home directory. Losses are listed in the JSON manifest; `--strict` rejects any loss before installation, including discarded timing or model metadata.
+
+Claude is readable but not a target. Live OpenCode migration requires a native export first. OpenCode output is a **1.17.20 import bundle**, not a validated v2 artifact.
+
 Private reasoning and runtime state do not migrate. OMP external blob images are omitted and reported. Unsupported histories or tool sequences fail rather than being silently reordered. This does not cover all 18 formats supported by [session-migrate](https://github.com/xhluca/session-migrate).
 
-## Public benchmarks
-
-[Public HF benchmarks](benchmarks/README.md) cover LoCoMo conversation-memory retrieval and BEIR SciFact, with pinned dataset/model revisions, real CLI runs, Semble baselines, and query-length breakdowns. Only the runner, methodology, and aggregate results are public; raw data and personal sessions remain ignored.
+</details>
 
 ## Development
 
