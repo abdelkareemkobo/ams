@@ -40,6 +40,7 @@ dependencies = [
  "chrono",
  "clap",
  "clap_complete",
+ "hf-hub",
  "model2vec-rs",
  "rayon",
  "rusqlite",
@@ -47,8 +48,10 @@ dependencies = [
  "serde_json",
  "tempfile",
  "terminal_size",
+ "unicode-normalization",
  "unicode-segmentation",
  "unicode-width",
+ "ureq",
  "uuid",
  "walkdir",
 ]
@@ -969,14 +972,12 @@ checksum = "51020c65a18a206a4158aa354db49de672da7b1feab5b8213896bd54d03acb17"
 dependencies = [
  "anyhow",
  "half",
- "hf-hub",
  "safetensors",
  "serde",
  "serde_json",
  "tokenizers",
  "unicode-normalization",
  "unicode_categories",
- "ureq",
 ]
 
 [[package]]

@@ -24,6 +24,30 @@ pub struct Entry {
     pub status: String,
     pub error: Option<String>,
     pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic_match: Option<SemanticMatch>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SemanticMatch {
+    /// Zero-based ordinal in the semantic chunk stream; a title chunk is optional.
+    pub chunk: usize,
+    pub title_match: bool,
+    pub cosine: f64,
+    /// Similarity of the highlighted excerpt within the winning chunk; not used for ranking.
+    pub excerpt_cosine: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hybrid: Option<HybridMatch>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HybridMatch {
+    /// Coverage-adaptive lexical/semantic score, not a confidence probability.
+    pub score: f64,
+    pub semantic_weight: f64,
+    /// BM25 evidence for the winning chunk, including its topic/project context.
+    pub lexical_score: f64,
+    pub matched_terms: Vec<String>,
 }
 
 #[derive(Default, Debug, Serialize)]
@@ -80,7 +104,7 @@ impl Catalog {
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 2 {
+        if version > 3 {
             bail!("catalog schema {version} is newer than this ams binary supports");
         }
         if version == 0
@@ -120,6 +144,28 @@ impl Catalog {
                 COMMIT;")?;
         } else if version == 0 {
             db.execute_batch("PRAGMA user_version=2")?;
+        }
+        if version < 3 {
+            // Chunk text is shared across models. Existing vectors remain valid:
+            // `embed` backfills this lexical index without recomputing them.
+            db.execute_batch("BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS semantic_documents(
+                    id TEXT PRIMARY KEY,content_hash TEXT NOT NULL,cwd TEXT NOT NULL,
+                    text_policy TEXT NOT NULL,lexical_policy TEXT NOT NULL,
+                    FOREIGN KEY(id) REFERENCES entries(id) ON DELETE CASCADE);
+                CREATE TABLE IF NOT EXISTS semantic_chunks(
+                    row_id INTEGER PRIMARY KEY,id TEXT NOT NULL,chunk INTEGER NOT NULL,
+                    title_match INTEGER NOT NULL,text TEXT NOT NULL,UNIQUE(id,chunk),
+                    FOREIGN KEY(id) REFERENCES semantic_documents(id) ON DELETE CASCADE);
+                CREATE VIRTUAL TABLE IF NOT EXISTS semantic_chunks_fts USING fts5(
+                    body,title,project,content='',contentless_delete=1,
+                    tokenize=\"unicode61 tokenchars '_'\");
+                CREATE VIRTUAL TABLE IF NOT EXISTS semantic_chunks_vocab USING fts5vocab(semantic_chunks_fts,'row');
+                CREATE TRIGGER IF NOT EXISTS semantic_chunks_delete AFTER DELETE ON semantic_chunks BEGIN
+                    DELETE FROM semantic_chunks_fts WHERE rowid=old.row_id;
+                END;
+                PRAGMA user_version=3;
+                COMMIT;")?;
         }
         Ok(Self { db })
     }
@@ -446,6 +492,10 @@ impl Catalog {
             "DELETE FROM embeddings WHERE id=?1 AND content_hash!=?2",
             params![entry.id, hash],
         )?;
+        tx.execute(
+            "DELETE FROM semantic_documents WHERE id=?1 AND (content_hash!=?2 OR cwd!=(SELECT cwd FROM entries WHERE id=?1))",
+            params![entry.id, hash],
+        )?;
         Ok(())
     }
 
@@ -686,6 +736,7 @@ impl Catalog {
                             status: "ok".into(),
                             error: None,
                             summary: bounded(&text, 600),
+                            semantic_match: None,
                         };
                         self.store(&entry, &text, &state, &content_hash(&entry.title, &text))?;
                     }
@@ -727,6 +778,7 @@ fn row_entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
         status: row.get(8)?,
         error: row.get(9)?,
         summary: row.get(10)?,
+        semantic_match: None,
     })
 }
 
@@ -884,6 +936,7 @@ fn failed_entry(format: Format, path: &Path, id: String, bytes: u64, error: &str
         status: "error".into(),
         error: Some(error.into()),
         summary: String::new(),
+        semantic_match: None,
     }
 }
 fn string<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -1134,6 +1187,7 @@ fn extract_export(path: &Path, id: String, bytes: u64) -> Result<(Entry, String)
         status: "ok".into(),
         error: None,
         summary: bounded(&text, 600),
+        semantic_match: None,
     };
     Ok((entry, text))
 }

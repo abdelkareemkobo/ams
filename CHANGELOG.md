@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Highlight the winning passage in the picker and expose word/semantic evidence in JSON.
+- Add Ctrl-R to resume from every picker; Enter returns the ID unless `--resume` is set. Disable selection while results reload.
+- Rank passages with BM25 and adaptive Model2Vec blending, using Unicode words, split identifiers, titles, and project context. Result limits no longer alter the ranked prefix.
+- Default to Potion-code-16M-v2; retain explicit Blink and other local Model2Vec models, with shared Hugging Face cache lookup.
+- Exclude balanced harness containers from semantic input without changing literal search or native histories. Version the input policy and reject stale vectors.
+- Add schema 3 shared passages and lexical indexes; preserve valid vectors during backfill and invalidate evidence when session content or project changes.
+- Keep local experiments and private session data out of published source and package contents; retain synthetic fixtures and product regression coverage.
+- Add a public-only retrieval benchmark for pinned Hugging Face LoCoMo and SciFact data, with isolated catalogs, actual CLI/Semble comparisons, query-length metrics, and aggregate-only publication.
+
 ## 0.1.1
 
 - Replace wrapping path/transcript dumps with a compact Unicode-width-aware table. Add explicit `--details` and human-readable `show`; JSON records retain full metadata.
@@ -19,4 +30,3 @@
 - Optional Model2Vec chunked semantic retrieval and lexical/vector rank fusion, with model/content identity checks and incremental embedding.
 - Optional validated portable migration into OMP, Pi, and Codex; OpenCode 1.17.20 artifact export, explicit loss accounting, strict/dry-run modes, atomic no-clobber installation, and parallel batches.
 - Correct native title precedence: current OMP title slot, trailing Pi names, Codex thread renames. Canonical Codex message history takes precedence over mirrored UI events.
-- Reproducible search-first session-migrate comparison harness with deterministic native corpus, exact-ID correctness gates, isolated targets, raw timing samples, and separate body-search capability measurements.

@@ -9,13 +9,18 @@ use ams::model::Format;
 use anyhow::{Context, Result, bail};
 use terminal_size::{Width, terminal_size};
 
+pub struct Selection {
+    pub id: String,
+    pub resume: bool,
+}
+
 pub fn select(
     db_path: &Path,
     initial_query: Option<&str>,
     semantic: bool,
     model: &str,
     format: Option<Format>,
-) -> Result<Option<String>> {
+) -> Result<Option<Selection>> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         bail!("interactive picker needs a terminal; use ams find --json for scripts");
     }
@@ -45,7 +50,7 @@ pub fn select(
     // fzf may discard reload stderr; retain diagnostics on the controlling tty.
     // Converting failure to successful empty output replaces stale matches.
     let reload = format!(
-        "change:unbind(enter)+reload:{} 2>/dev/tty || :",
+        "change:unbind(enter,ctrl-r)+reload:{} 2>/dev/tty || :",
         shell_helper(semantic, format, false)
     );
     let preview_window = if columns >= 120 {
@@ -55,9 +60,9 @@ pub fn select(
     };
     let preview = shell_helper(semantic, format, true);
     let header = if semantic {
-        "Sessions · meaning + words\nEnter select · Esc cancel"
+        "Sessions · meaning + words\nEnter ID · Ctrl-R resume · Esc cancel"
     } else {
-        "Sessions · words in history\nEnter select · Esc cancel"
+        "Sessions · words in history\nEnter ID · Ctrl-R resume · Esc cancel"
     };
     let mut child = Command::new("fzf")
         .args([
@@ -79,7 +84,10 @@ pub fn select(
         .arg(format!("--query={query}"))
         .arg(format!("--header={header}"))
         .arg(format!("--bind={reload}"))
-        .arg("--bind=load:rebind(enter)")
+        // --expect bypasses unbind and could resume an obsolete row while
+        // a query reload is pending. Explicit bindings obey the reload guard.
+        .arg("--bind=enter:print(enter)+accept,ctrl-r:print(ctrl-r)+accept")
+        .arg("--bind=load:rebind(enter,ctrl-r)")
         .arg(format!("--preview={preview}"))
         .arg(format!("--preview-window={preview_window}"))
         .env("AMS_PICKER_EXE", &executable)
@@ -115,7 +123,9 @@ pub fn select(
         bail!("fzf exited {}", output.status);
     }
     let selected = String::from_utf8(output.stdout).context("reading selected catalog ID")?;
-    let Some(row) = selected.lines().next() else {
+    let mut lines = selected.lines();
+    let resume = lines.next() == Some("ctrl-r");
+    let Some(row) = lines.next() else {
         return Ok(None);
     };
     let (id, _) = row
@@ -124,7 +134,10 @@ pub fn select(
     if id.is_empty() {
         bail!("picker returned an empty catalog ID");
     }
-    Ok(Some(id.to_owned()))
+    Ok(Some(Selection {
+        id: id.to_owned(),
+        resume,
+    }))
 }
 
 fn helper_command(

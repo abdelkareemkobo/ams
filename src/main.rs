@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 mod display;
 mod picker;
 
-const DEFAULT_MODEL: &str = "minishlab/potion-base-8M";
+const DEFAULT_MODEL: &str = "minishlab/potion-code-16M-v2";
 
 #[derive(Parser)]
 #[command(
@@ -437,9 +437,9 @@ fn selected_entry(
     semantic: bool,
     model: &str,
     format: Option<Format>,
-) -> Result<Option<Entry>> {
+) -> Result<Option<(Entry, bool)>> {
     picker::select(&db_path(cli)?, query, semantic, model, format)?
-        .map(|id| db.resolve(&id))
+        .map(|selection| Ok((db.resolve(&selection.id)?, selection.resume)))
         .transpose()
 }
 
@@ -580,10 +580,14 @@ fn run(cli: Cli) -> Result<()> {
         }) => {
             let db = open_catalog(&cli, true)?;
             if *pick {
-                if let Some(entry) =
+                if let Some((entry, resume)) =
                     selected_entry(&cli, &db, Some(query), false, DEFAULT_MODEL, *format)?
                 {
-                    emit_selection(&entry, cli.json)?;
+                    if resume {
+                        resume_entry(&entry, false, cli.json)?;
+                    } else {
+                        emit_selection(&entry, cli.json)?;
+                    }
                 }
             } else {
                 let entries = if *titles_only {
@@ -619,10 +623,10 @@ fn run(cli: Cli) -> Result<()> {
             resume,
         }) => {
             let db = open_catalog(&cli, true)?;
-            if let Some(entry) =
+            if let Some((entry, resume_key)) =
                 selected_entry(&cli, &db, query.as_deref(), *semantic, model, *format)?
             {
-                if *resume {
+                if *resume || resume_key {
                     resume_entry(&entry, false, cli.json)?;
                 } else {
                     emit_selection(&entry, cli.json)?;
@@ -634,8 +638,10 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(id) = id {
                 resume_entry(&db.resolve(id)?, *print, cli.json)?;
             } else {
-                if let Some(entry) = selected_entry(&cli, &db, None, false, DEFAULT_MODEL, None)? {
-                    resume_entry(&entry, *print, cli.json)?;
+                if let Some((entry, resume_key)) =
+                    selected_entry(&cli, &db, None, false, DEFAULT_MODEL, None)?
+                {
+                    resume_entry(&entry, *print && !resume_key, cli.json)?;
                 }
             }
         }
@@ -661,8 +667,14 @@ fn run(cli: Cli) -> Result<()> {
         }) => {
             let db = open_catalog(&cli, true)?;
             if *pick {
-                if let Some(entry) = selected_entry(&cli, &db, Some(query), true, model, *format)? {
-                    emit_selection(&entry, cli.json)?;
+                if let Some((entry, resume)) =
+                    selected_entry(&cli, &db, Some(query), true, model, *format)?
+                {
+                    if resume {
+                        resume_entry(&entry, false, cli.json)?;
+                    } else {
+                        emit_selection(&entry, cli.json)?;
+                    }
                 }
             } else {
                 #[cfg(feature = "semantic")]
@@ -704,7 +716,7 @@ fn run(cli: Cli) -> Result<()> {
                     Some(entry) => entry,
                     None => db.resolve(id)?,
                 };
-                display::detail(&entry, &mut out, width)?;
+                display::picker_detail(&entry, &mut out, width)?;
             } else {
                 for entry in entries {
                     writeln!(out, "{}\t{}", entry.id, display::picker_row(&entry, width))?;

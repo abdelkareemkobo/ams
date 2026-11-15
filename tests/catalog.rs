@@ -471,3 +471,45 @@ fn changed_content_invalidates_vectors_but_unchanged_scan_preserves_them() {
         assert!(error.contains("missing or stale embeddings"));
     }
 }
+
+#[test]
+fn editing_and_forgetting_sessions_remove_chunk_hits_even_when_rowids_are_reused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("sessions/one.jsonl");
+    pi(&source, "chunk-source", "oldorchard");
+    let database = tmp.path().join("catalog.db");
+    let mut catalog = Catalog::open(&database).unwrap();
+    catalog.scan(&[(Format::Pi, source.clone())], 1).unwrap();
+    let connection = Connection::open(&database).unwrap();
+    let cache = |text: &str| {
+        connection.execute(
+            "INSERT INTO semantic_documents SELECT id,content_hash,cwd,'text-policy','lexical-policy' FROM entries WHERE native_id='chunk-source'",[],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO semantic_chunks(id,chunk,title_match,text) SELECT id,0,0,?1 FROM entries WHERE native_id='chunk-source'",[text],
+        ).unwrap();
+        connection
+            .execute(
+                "INSERT INTO semantic_chunks_fts(rowid,body,title,project) VALUES(?1,?2,'','')",
+                params![connection.last_insert_rowid(), text],
+            )
+            .unwrap();
+    };
+    let hits = |term: &str| {
+        connection.prepare(
+            "SELECT e.native_id FROM semantic_chunks_fts JOIN semantic_chunks c ON c.row_id=semantic_chunks_fts.rowid
+             JOIN entries e ON e.id=c.id WHERE semantic_chunks_fts MATCH ?1 ORDER BY e.id",
+        ).unwrap().query_map([term],|row|row.get::<_,String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    cache("oldorchard");
+    assert_eq!(hits("oldorchard"), ["chunk-source"]);
+    pi(&source, "chunk-source", "newgarden");
+    catalog.scan(&[], 1).unwrap();
+    assert!(hits("oldorchard").is_empty());
+    cache("newgarden");
+    assert_eq!(hits("newgarden"), ["chunk-source"]);
+    assert!(hits("oldorchard").is_empty());
+    catalog.remove_root(Format::Pi, &source).unwrap();
+    assert!(hits("newgarden").is_empty());
+    assert!(fs::read_to_string(source).unwrap().contains("newgarden"));
+}

@@ -71,8 +71,97 @@ pub fn picker_row(entry: &Entry, width: usize) -> String {
 }
 
 pub fn detail(entry: &Entry, out: &mut impl Write, width: usize) -> io::Result<()> {
+    detail_inner(entry, out, width, false)
+}
+
+pub fn picker_detail(entry: &Entry, out: &mut impl Write, width: usize) -> io::Result<()> {
+    detail_inner(entry, out, width, true)
+}
+
+fn detail_inner(
+    entry: &Entry,
+    out: &mut impl Write,
+    width: usize,
+    highlight: bool,
+) -> io::Result<()> {
     if width == 0 {
         return Ok(());
+    }
+    if let Some(evidence) = &entry.semantic_match {
+        let source = if evidence.title_match {
+            "title".to_owned()
+        } else {
+            format!("conversation chunk {}", evidence.chunk + 1)
+        };
+        write_wrapped(
+            out,
+            &format!("Ranked passage: {source}"),
+            width,
+            false,
+            None,
+        )?;
+        write_wrapped(
+            out,
+            &format!(
+                "Cosine: {:.3} (similarity, not confidence)",
+                evidence.cosine
+            ),
+            width,
+            false,
+            None,
+        )?;
+        if let Some(hybrid) = &evidence.hybrid {
+            write_wrapped(
+                out,
+                &format!(
+                    "Ranking weights: words {:.0}%, Model2Vec {:.0}%.",
+                    (1.0 - hybrid.semantic_weight) * 100.0,
+                    hybrid.semantic_weight * 100.0
+                ),
+                width,
+                false,
+                None,
+            )?;
+            write_wrapped(
+                out,
+                &format!(
+                    "BM25: {:.3}; combined score: {:.3}.",
+                    hybrid.lexical_score, hybrid.score
+                ),
+                width,
+                false,
+                None,
+            )?;
+            if !hybrid.matched_terms.is_empty() {
+                write_wrapped(
+                    out,
+                    &format!(
+                        "Word evidence (passage/topic/project): {}",
+                        field_text(&hybrid.matched_terms.join(", "))
+                    ),
+                    width,
+                    false,
+                    None,
+                )?;
+            }
+        }
+        write_wrapped(
+            out,
+            "Supporting excerpt (not model token attribution):",
+            width,
+            false,
+            None,
+        )?;
+        let passage = safe_text(&entry.summary, true);
+        if highlight {
+            write!(out, "\x1b[1;33m")?;
+        }
+        let written = write_wrapped(out, &passage, width, true, None);
+        if highlight {
+            write!(out, "\x1b[0m")?;
+        }
+        written?;
+        writeln!(out)?;
     }
     for (label, value) in [
         ("Session", entry.title.as_str()),
@@ -94,7 +183,7 @@ pub fn detail(entry: &Entry, out: &mut impl Write, width: usize) -> io::Result<(
             None,
         )?;
     }
-    if !entry.summary.trim().is_empty() {
+    if entry.semantic_match.is_none() && !entry.summary.trim().is_empty() {
         writeln!(out)?;
         write_wrapped(out, "Preview:", width, false, None)?;
         let mut preview = String::new();
@@ -419,6 +508,7 @@ mod tests {
             error: None,
             summary: "Secret transcript body. A readable preview of the matching conversation."
                 .into(),
+            semantic_match: None,
         }
     }
 
@@ -432,6 +522,29 @@ mod tests {
         assert!(!text.chars().any(|character| {
             unsafe_direction(character) || (character.is_control() && character != '\n')
         }));
+    }
+
+    #[test]
+    fn semantic_passage_is_complete_safe_and_highlight_does_not_leak_into_metadata() {
+        let mut entry = entry();
+        entry.summary = format!("{}\x1b[2J\u{202e}end", "界 ".repeat(900));
+        entry.semantic_match = Some(ams::catalog::SemanticMatch {
+            chunk: 3,
+            title_match: false,
+            cosine: 0.75,
+            excerpt_cosine: 0.9,
+            hybrid: None,
+        });
+        let mut out = Vec::new();
+        picker_detail(&entry, &mut out, 48).unwrap();
+        let colored = String::from_utf8(out).unwrap();
+        let passage_end = colored.find("\x1b[0m").unwrap();
+        assert!(colored[..passage_end].contains("end"));
+        assert!(!colored[..passage_end].contains("Session:"));
+        let plain = colored.replace("\x1b[1;33m", "").replace("\x1b[0m", "");
+        assert_safe_width(&plain, 48);
+        assert_eq!(colored[..passage_end].matches('界').count(), 900);
+        assert!(plain.contains("\\u{1b}[2J"));
     }
 
     #[test]

@@ -1,27 +1,55 @@
-# Local benchmark evidence
+# Public retrieval benchmarks
 
-These timing reports are for **ams 0.1.0** (exact executable versions/hashes are in the JSON). The 0.1.1 terminal/picker redesign is verified separately and has not been re-benchmarked here.
+[Measured results](results.md) compare the real ams CLI with Semble docs-mode retrieval using the same static Model2Vec model. This is ranking evaluation, not answer generation or a latency leaderboard.
 
-- [300-session final run](results-300.md), [raw samples](results-300.json): search/catalog operations plus optional large OMP→Pi conversion.
-- [3,000-session final run](results-3000.md), [raw samples](results-3000.json): larger-catalog scaling.
-- [3,000-session pre-optimization run](results-3000-before.md), [raw samples](results-3000-before.json): retained evidence of the indexing bottleneck, not the shipped result.
+The earlier local experiments used private sessions. No Hugging Face dataset had been evaluated in those experiments: LoCoMo, LongMemEval, SciFact and NFCorpus were recommendations. This public benchmark evaluates **LoCoMo and SciFact**; it does not publish or reuse the private corpus, its queries, or its labels.
 
-Hardware: AMD Ryzen 9 9950X, 32 logical CPUs, Linux x86-64. Both tools run as independent CLI processes; ams release build, one scan worker. Nine alternating repetitions per operation. Baseline: session-migrate 0.12.0, commit `45351ff95ce79684c23377920b92026ecbe9759b`. Exact executable hashes, corpus hashes/bytes, commands, machine details, raw samples, medians and nearest-rank p95 are in each JSON report.
+## Reproduce
 
-For public publication, the workstation-specific absolute path to the ams executable is normalized to `target/release/ams` in the JSON reports. Measurements, executable/corpus hashes, and all timing samples are unchanged.
+Requires Rust, [uv](https://docs.astral.sh/uv/), and network access for public packages/data/model downloads. Python dependencies are pinned in the script; they are not application dependencies.
 
-The generated corpus is deterministic, uses sanitized native OMP/Pi/Codex fixture structures, and is shared by both tools. Native ID sets, incremental counts, late-conversation body retrieval, and unchanged source files are checked outside timing. Each fresh scan uses a new database; source files and OS caches are warm. No filesystem-cache drop or network-filesystem experiment was performed. These are process wall times including startup and JSON output generation, not in-process microbenchmarks. Memory/RSS was not measured.
+```sh
+cargo build --locked --release
+env PYTHONHASHSEED=0 OPENBLAS_NUM_THREADS=1 \
+  uv run --script benchmarks/public.py \
+  --ams target/release/ams --report benchmarks/results.md
+```
 
-Indexing is not identical work: ams indexes readable conversations as well as titles; session-migrate indexes metadata. Metadata/title queries have identical expected session sets. The baseline does not support equivalent body or semantic queries, so body search has no relative speedup. A Rust rewrite of all baseline adapters is not claimed.
+Use `--dataset locomo` or `--dataset scifact` for a single dataset. Without `--report`, aggregate Markdown is written to `benchmark-local/public/results.md` instead of the public result file.
 
-The larger initial run revealed repeated FTS deletion scans on an unindexed text ID, plus a transaction per file. The shipped index uses stable integer primary keys for FTS row identity and one transaction per scan. Native sources are still read-only; durable SQLite synchronization is not disabled. Pre-optimization and final data are both retained rather than hiding the regression. An identity regression covers root removal, SQLite VACUUM, source edits, and removal of stale search hits.
+The runner has no private catalog, root, cases, or arbitrary dataset input option. It downloads only the repositories/revisions declared in `public.py`, creates fresh catalogs from generated **public-data-only** Pi sessions, calls `scan --no-defaults`, and isolates the CLI's home/state/config directories. It never scans the user's agent stores. Temporary sessions and indexes are removed after each corpus. Downloads and JSON aggregates remain ignored under `benchmark-local/public/`.
 
-Additional exercised behavior, separate from these synthetic timings:
+## Datasets actually evaluated
 
-- Read-only default discovery and known-session recall were exercised across all five native stores, including OMP profiles and OpenCode's shared database. Private source catalogs, conversation contents, and personal store inventories are not included in this repository.
-- For each of the five real agent stores, a remembered body fragment found the original indexed session, and `resume --print` produced the correct native program. Real agents were not launched against private sessions.
-- The actual interactive fzf picker was opened, filtered, and selected a synthetic session, returning its catalog ID with exit status zero.
-- Actual Model2Vec inference used `potion-base-8M` revision `bf8b056651a2c21b8d2565580b8569da283cab23` from a local directory. A meaning-only query with **zero lexical hits** ranked the expected database discussion first. Editing a source rejected stale vectors, then re-embedded exactly the changed session and skipped the other two.
-- An OMP fixture was installed into an isolated Pi home; the real Pi CLI successfully parsed it and exported HTML. Large-session benchmark conversion independently reparses both writers through session-migrate and checks exact user/assistant text.
+| Dataset | HF input | Retrieval task |
+|---|---|---|
+| [LoCoMo community mirror](https://huggingface.co/datasets/bhoy/locomo) | Mirror's `test` split only; 400 QA rows spanning two conversations and 55 chronological sessions | Map annotated evidence dialog IDs to their containing sessions. Search only the question's own conversation history. Exclude category-5 adversarial questions and questions without evidence; never index questions, answers, evidence flags, summaries, or observations. |
+| [BEIR SciFact](https://huggingface.co/datasets/BeIR/scifact), [test qrels](https://huggingface.co/datasets/BeIR/scifact-qrels) | All 5,183 paper titles/abstracts; queries selected by the official test relevance judgments | Retrieve supporting scientific papers for claims. Preserve the full corpus rather than evaluating only annotated positive papers. |
 
-Run `python3 scripts/benchmark.py --help` for options. Install session-migrate from the pinned commit above and pass its executable with `--baseline`. Models and private source catalogs are not part of the benchmark corpus.
+The runner pins each HF Git revision and records downloaded-file SHA-256 values in its report. It does not tune retrieval parameters or select a model on these test questions.
+
+LoCoMo's session dates, speaker names, text, and supplied BLIP image captions are input text. Images are neither downloaded nor interpreted. Some upstream evidence strings contain several whitespace-separated IDs or zero-padded turn numbers; these are normalized uniformly. Unsupported or missing references fail the run rather than silently reducing the positive labels. The excluded-row counts are reported.
+
+LoCoMo is **not** an official LoCoMo QA score, and this mirror's test split is not the complete ten-conversation canonical dataset. It is a conversation-memory retrieval adaptation. SciFact is a useful independent retrieval control, not a coding-session benchmark.
+
+## Methods and metrics
+
+- **ams-find:** literal all-query-words matching; included as a lexical baseline, not an appropriate interface for full questions.
+- **ams-semantic:** actual `ask --semantic-only`.
+- **ams-hybrid:** actual `ask`, with the shipped passage ranking and session grouping.
+- **semble-bm25 / semble-hybrid:** actual Semble 0.7.1 library, `ContentType.DOCS`, `rerank=False`, with BM25-only or automatic hybrid weighting. Fetch all passage candidates, then deduplicate by the best-ranked passage per document. This is not default top-ten-chunk CLI behavior.
+
+All embedding inference uses pinned `minishlab/potion-code-16M-v2` assets locally. Semble's Python Model2Vec encoder retains its default 512-token limit; ams retains its own preprocessing and input policy. Metadata/body come from public source documents. No transformer, cross-encoder, hosted inference, query expansion, or LLM judge is used.
+
+MRR@10 scores the first relevant result. nDCG@10 uses qrel gains `2^relevance - 1`. Recall@10 measures the fraction of labeled relevant documents retrieved; Hit@10 measures whether at least one is retrieved. These differ when a question has multiple supporting sessions/papers. Aggregation is query-weighted.
+
+Whitespace-word length buckets are 1–4, 5–12, and 13+ words. These contain different original dataset questions: they are **not paired rewrites**, and their scores cannot establish that changing word count alone improves retrieval. The report includes bucket sizes.
+
+Both products retain their own chunking/tokenization. Warm Semble Python API timings and repeated ams CLI process startups are not directly comparable, so this benchmark does not report speed rankings. Scores are also not comparable with Semble's published code-span NDCG leaderboard or the earlier private-session pilot.
+
+## Attribution and publication safety
+
+- LoCoMo: [Maharana et al., ACL 2024](https://github.com/snap-research/locomo), [canonical schema](https://github.com/snap-research/locomo/blob/main/README.MD), [CC BY-NC 4.0 license](https://github.com/snap-research/locomo/blob/main/LICENSE.txt). The HF repository is a community mirror; follow the upstream dataset's noncommercial terms.
+- SciFact/BEIR: [dataset card](https://huggingface.co/datasets/BeIR/scifact), [relevance judgments](https://huggingface.co/datasets/BeIR/scifact-qrels), CC BY-SA 4.0. See their cards for original SciFact and BEIR citations.
+
+No raw dataset is vendored or relicensed under the project's MIT license. Only this README, `public.py`, and aggregate `results.md` are allowed in the public benchmark directory. Private sessions, downloaded data/model weights, generated JSONL, catalogs, and local experiment archives remain ignored and excluded from Cargo packages.

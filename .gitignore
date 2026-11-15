@@ -3,6 +3,10 @@
 *.sqlite3-shm
 *.sqlite3-wal
 /benchmark-local/
+/benchmarks/*
+!/benchmarks/README.md
+!/benchmarks/public.py
+!/benchmarks/results.md
 
 # Local indexes, credentials, model weights, and scratch data are not source.
 *.db
@@ -18,4 +22,23 @@
 /models/
 /.cache/
 /sessions/
+/.claude/
+/.codex/
+/.omp/
+/.pi/
+/.opencode/
+
+# Real transcripts are local. Only these upstream synthetic fixtures are public.
+*.json
+*.json.*
+*.jsonl
+*.jsonl.*
+*.ndjson
+*.ndjson.*
+!/tests/fixtures/adapters/claude.jsonl
+!/tests/fixtures/adapters/codex.jsonl
+!/tests/fixtures/adapters/codex-paginated.jsonl
+!/tests/fixtures/adapters/omp.jsonl
+!/tests/fixtures/adapters/pi.jsonl
+!/tests/fixtures/adapters/opencode.json
 __pycache__/
