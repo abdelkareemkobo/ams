@@ -2,16 +2,16 @@ use crate::model::Format;
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
     pub id: String,
     pub format: Format,
@@ -28,7 +28,7 @@ pub struct Entry {
     pub semantic_match: Option<SemanticMatch>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SemanticMatch {
     /// Zero-based ordinal in the semantic chunk stream; a title chunk is optional.
     pub chunk: usize,
@@ -40,7 +40,7 @@ pub struct SemanticMatch {
     pub hybrid: Option<HybridMatch>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HybridMatch {
     /// Coverage-adaptive lexical/semantic score, not a confidence probability.
     pub score: f64,
@@ -104,7 +104,7 @@ impl Catalog {
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 3 {
+        if version > 4 {
             bail!("catalog schema {version} is newer than this ams binary supports");
         }
         if version == 0
@@ -145,10 +145,13 @@ impl Catalog {
         } else if version == 0 {
             db.execute_batch("PRAGMA user_version=2")?;
         }
-        if version < 3 {
-            // Chunk text is shared across models. Existing vectors remain valid:
-            // `embed` backfills this lexical index without recomputing them.
+        if version < 4 {
+            // Schema 4 upgrades semantic_chunks_fts to Porter stemming while preserving
+            // existing vectors (`embed` backfills lexical chunks without recomputing vectors).
             db.execute_batch("BEGIN IMMEDIATE;
+                DROP TRIGGER IF EXISTS semantic_chunks_delete;
+                DROP TABLE IF EXISTS semantic_chunks_vocab;
+                DROP TABLE IF EXISTS semantic_chunks_fts;
                 CREATE TABLE IF NOT EXISTS semantic_documents(
                     id TEXT PRIMARY KEY,content_hash TEXT NOT NULL,cwd TEXT NOT NULL,
                     text_policy TEXT NOT NULL,lexical_policy TEXT NOT NULL,
@@ -157,14 +160,14 @@ impl Catalog {
                     row_id INTEGER PRIMARY KEY,id TEXT NOT NULL,chunk INTEGER NOT NULL,
                     title_match INTEGER NOT NULL,text TEXT NOT NULL,UNIQUE(id,chunk),
                     FOREIGN KEY(id) REFERENCES semantic_documents(id) ON DELETE CASCADE);
-                CREATE VIRTUAL TABLE IF NOT EXISTS semantic_chunks_fts USING fts5(
+                CREATE VIRTUAL TABLE semantic_chunks_fts USING fts5(
                     body,title,project,content='',contentless_delete=1,
-                    tokenize=\"unicode61 tokenchars '_'\");
-                CREATE VIRTUAL TABLE IF NOT EXISTS semantic_chunks_vocab USING fts5vocab(semantic_chunks_fts,'row');
-                CREATE TRIGGER IF NOT EXISTS semantic_chunks_delete AFTER DELETE ON semantic_chunks BEGIN
+                    tokenize=\"porter unicode61 tokenchars '_'\");
+                CREATE VIRTUAL TABLE semantic_chunks_vocab USING fts5vocab(semantic_chunks_fts,'row');
+                CREATE TRIGGER semantic_chunks_delete AFTER DELETE ON semantic_chunks BEGIN
                     DELETE FROM semantic_chunks_fts WHERE rowid=old.row_id;
                 END;
-                PRAGMA user_version=3;
+                PRAGMA user_version=4;
                 COMMIT;")?;
         }
         Ok(Self { db })
@@ -302,6 +305,11 @@ impl Catalog {
                                     && (ext == "json"
                                         || path.file_name().and_then(|s| s.to_str())
                                             == Some("opencode.db")))
+                                || (matches!(format, Format::Antigravity)
+                                    && path.file_name().and_then(|s| s.to_str())
+                                        == Some("conversation_summaries.db"))
+                                || (matches!(format, Format::Omnigent)
+                                    && path.file_name().and_then(|s| s.to_str()) == Some("chat.db"))
                             {
                                 // OpenCode auth/configuration and storage sidecars are not exported sessions.
                                 if matches!(format, Format::Opencode)
@@ -335,20 +343,28 @@ impl Catalog {
             let mut seen = BTreeSet::new();
             let mut changed = Vec::new();
             for path in paths {
-                if matches!(format, Format::Opencode)
-                    && matches!(
-                        path.extension().and_then(|s| s.to_str()),
-                        Some("db" | "sqlite" | "sqlite3")
-                    )
-                {
-                    match self.scan_opencode(&path, &root, &mut report) {
+                if matches!(
+                    format,
+                    Format::Opencode | Format::Antigravity | Format::Omnigent
+                ) && matches!(
+                    path.extension().and_then(|s| s.to_str()),
+                    Some("db" | "sqlite" | "sqlite3")
+                ) {
+                    let result = match format {
+                        Format::Opencode => self.scan_opencode(&path, &root, &mut report),
+                        Format::Antigravity => self.scan_antigravity(&path, &root, &mut report),
+                        Format::Omnigent => self.scan_omnigent(&path, &root, &mut report),
+                        _ => unreachable!(),
+                    };
+                    match result {
                         Ok(ids) => seen.extend(ids),
                         Err(_) => {
                             // A failed inventory must never mark all of its sessions missing.
                             complete = false;
                             report.errors += 1;
                             report.root_errors.push(format!(
-                                "opencode {}: database inventory failed or schema unsupported",
+                                "{} {}: database inventory failed or schema unsupported",
+                                format,
                                 path.display()
                             ));
                             self.mark_unavailable(format, &root, Some(&path))?;
@@ -761,6 +777,296 @@ impl Catalog {
         }
         Ok(ids)
     }
+
+    fn scan_antigravity(
+        &mut self,
+        path: &Path,
+        root: &Path,
+        report: &mut ScanReport,
+    ) -> Result<Vec<String>> {
+        fingerprint(path)?;
+        let source = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        source.busy_timeout(std::time::Duration::from_secs(2))?;
+        source.execute_batch("PRAGMA query_only=ON; BEGIN")?;
+        let summary_cols = table_columns(&source, "conversation_summaries")?;
+        if ![
+            "conversation_id",
+            "title",
+            "preview",
+            "step_count",
+            "last_modified_time",
+            "workspace_uris",
+        ]
+        .iter()
+        .all(|c| summary_cols.contains(*c))
+        {
+            bail!("unsupported Antigravity conversation_summaries schema");
+        }
+        let fts_cols = table_columns(&source, "conversations_fts")?;
+        let has_fts = ["conversation_id", "chunk_index", "user_body", "agent_body"]
+            .iter()
+            .all(|c| fts_cols.contains(*c));
+        let mut fts_counts = HashMap::<String, i64>::new();
+        if has_fts {
+            let mut stmt = source
+                .prepare("SELECT conversation_id, count(*) FROM conversations_fts GROUP BY conversation_id")?;
+            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+                let (cid, count) = row?;
+                fts_counts.insert(cid, count);
+            }
+        }
+        let mut stmt = source.prepare(
+            "SELECT conversation_id, COALESCE(title,''), COALESCE(preview,''), step_count,
+             COALESCE(CAST(last_modified_time AS TEXT),''), COALESCE(workspace_uris,'')
+             FROM conversation_summaries ORDER BY conversation_id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for (native_id, raw_title, preview, step_count, last_modified, workspace_uris) in rows {
+            if native_id.is_empty() {
+                continue;
+            }
+            let id = entry_id(Format::Antigravity, path, &native_id);
+            ids.push(id.clone());
+            let fts_count = fts_counts.get(&native_id).copied().unwrap_or(0);
+            let state = format!(
+                "agy|{step_count}|{last_modified}|{raw_title}|{workspace_uris}|{fts_count}"
+            );
+            let old: Option<(String, String)> = self
+                .db
+                .query_row(
+                    "SELECT fingerprint,status FROM entries WHERE id=?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if old.is_some_and(|(old, status)| old == state && status == "ok") {
+                report.unchanged += 1;
+                self.link_root(Format::Antigravity, root, &id)?;
+                continue;
+            }
+            report.scanned += 1;
+            let mut text = String::new();
+            if has_fts && fts_count > 0 {
+                let mut fts_stmt = source.prepare_cached(
+                    "SELECT COALESCE(user_body,''), COALESCE(agent_body,'')
+                     FROM conversations_fts WHERE conversation_id=?1 ORDER BY chunk_index",
+                )?;
+                let chunks = fts_stmt.query_map([&native_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for chunk in chunks {
+                    let (user_body, agent_body) = chunk?;
+                    if !user_body.trim().is_empty() {
+                        append_text(&mut text, &user_body);
+                    }
+                    if !agent_body.trim().is_empty() {
+                        append_text(&mut text, &agent_body);
+                    }
+                }
+            }
+            if text.is_empty() && !preview.trim().is_empty() {
+                append_text(&mut text, &preview);
+            }
+            let title = if !raw_title.trim().is_empty() {
+                raw_title
+            } else if !preview.trim().is_empty() {
+                bounded(preview.trim(), 160)
+            } else {
+                bounded(
+                    text.lines()
+                        .find(|line| !line.trim().is_empty())
+                        .unwrap_or(&native_id),
+                    160,
+                )
+            };
+            let cwd = antigravity_cwd(&workspace_uris);
+            let started_at = normalize_timestamp(&last_modified);
+            let bytes = text.len() as u64;
+            let entry = Entry {
+                id: id.clone(),
+                format: Format::Antigravity,
+                native_id,
+                path: path.to_path_buf(),
+                title,
+                cwd,
+                started_at,
+                bytes,
+                status: "ok".into(),
+                error: None,
+                summary: bounded(&text, 600),
+                semantic_match: None,
+            };
+            self.store(&entry, &text, &state, &content_hash(&entry.title, &text))?;
+            self.link_root(Format::Antigravity, root, &id)?;
+        }
+        Ok(ids)
+    }
+
+    fn scan_omnigent(
+        &mut self,
+        path: &Path,
+        root: &Path,
+        report: &mut ScanReport,
+    ) -> Result<Vec<String>> {
+        fingerprint(path)?;
+        let source = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        source.busy_timeout(std::time::Duration::from_secs(2))?;
+        source.execute_batch("PRAGMA query_only=ON; BEGIN")?;
+        let conv_cols = table_columns(&source, "conversations")?;
+        if !["id", "created_at", "updated_at", "title"]
+            .iter()
+            .all(|c| conv_cols.contains(*c))
+        {
+            bail!("unsupported Omnigent conversations schema");
+        }
+        let item_cols = table_columns(&source, "conversation_items")?;
+        if !["conversation_id", "position", "data", "search_text", "type"]
+            .iter()
+            .all(|c| item_cols.contains(*c))
+        {
+            bail!("unsupported Omnigent conversation_items schema");
+        }
+        let mut msg_states = HashMap::<Vec<u8>, (i64, i64)>::new();
+        {
+            let mut stmt = source.prepare(
+                "SELECT conversation_id, count(*), COALESCE(max(position), 0)
+                 FROM conversation_items WHERE type=1 GROUP BY conversation_id",
+            )?;
+            for row in stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })? {
+                let (cid, count, max_pos) = row?;
+                msg_states.insert(cid, (count, max_pos));
+            }
+        }
+        let mut workspaces = HashMap::<Vec<u8>, String>::new();
+        let label_cols = table_columns(&source, "conversation_labels")?;
+        if ["conversation_id", "key", "value"]
+            .iter()
+            .all(|c| label_cols.contains(*c))
+        {
+            let mut stmt = source.prepare(
+                "SELECT conversation_id, value FROM conversation_labels
+                 WHERE key='import.original_workspace'",
+            )?;
+            for row in stmt.query_map([], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (cid, val) = row?;
+                workspaces.insert(cid, val);
+            }
+        }
+        let mut stmt = source.prepare(
+            "SELECT id, created_at, updated_at, COALESCE(title,'')
+             FROM conversations ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for (raw_id, created_at, updated_at, raw_title) in rows {
+            if raw_id.is_empty() {
+                continue;
+            }
+            let native_id = hex_lower(&raw_id);
+            let id = entry_id(Format::Omnigent, path, &native_id);
+            ids.push(id.clone());
+            let (msg_count, max_pos) = msg_states.get(&raw_id).copied().unwrap_or((0, 0));
+            let cwd = workspaces.get(&raw_id).cloned().unwrap_or_default();
+            let state = format!("omnigent|{updated_at}|{raw_title}|{cwd}|{msg_count}|{max_pos}");
+            let old: Option<(String, String)> = self
+                .db
+                .query_row(
+                    "SELECT fingerprint,status FROM entries WHERE id=?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if old.is_some_and(|(old, status)| old == state && status == "ok") {
+                report.unchanged += 1;
+                self.link_root(Format::Omnigent, root, &id)?;
+                continue;
+            }
+            report.scanned += 1;
+            let mut text = String::new();
+            if msg_count > 0 {
+                let mut item_stmt = source.prepare_cached(
+                    "SELECT data, COALESCE(search_text,'') FROM conversation_items
+                     WHERE conversation_id=?1 AND type=1 ORDER BY position, created_at",
+                )?;
+                let items = item_stmt.query_map([raw_id.as_slice()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for item in items {
+                    let (data, search_text) = item?;
+                    let before = text.len();
+                    if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                        readable_content(&mut text, &value["content"]);
+                    }
+                    if text.len() == before && !search_text.trim().is_empty() {
+                        append_text(&mut text, &search_text);
+                    }
+                }
+            }
+            let title = if !raw_title.trim().is_empty() {
+                raw_title
+            } else {
+                bounded(
+                    text.lines()
+                        .find(|line| !line.trim().is_empty())
+                        .unwrap_or(&native_id),
+                    160,
+                )
+            };
+            let bytes = text.len() as u64;
+            let entry = Entry {
+                id: id.clone(),
+                format: Format::Omnigent,
+                native_id,
+                path: path.to_path_buf(),
+                title,
+                cwd,
+                started_at: iso_seconds(created_at),
+                bytes,
+                status: "ok".into(),
+                error: None,
+                summary: bounded(&text, 600),
+                semantic_match: None,
+            };
+            self.store(&entry, &text, &state, &content_hash(&entry.title, &text))?;
+            self.link_root(Format::Omnigent, root, &id)?;
+        }
+        Ok(ids)
+    }
 }
 
 fn row_entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
@@ -795,6 +1101,8 @@ pub fn default_roots() -> Vec<(Format, PathBuf)> {
     let claude = env_home("CLAUDE_CONFIG_DIR", home.join(".claude"));
     let codex = env_home("CODEX_HOME", home.join(".codex"));
     let opencode = env_home("XDG_DATA_HOME", home.join(".local/share")).join("opencode");
+    let antigravity = env_home("ANTIGRAVITY_HOME", home.join(".gemini/antigravity"));
+    let omnigent = env_home("OMNIGENT_HOME", home.join(".omnigent"));
     let mut roots = vec![
         (Format::Claude, claude.join("projects")),
         (Format::Codex, codex.join("sessions")),
@@ -803,6 +1111,15 @@ pub fn default_roots() -> Vec<(Format, PathBuf)> {
         (Format::Omp, home.join(".omp/agent/sessions")),
         (Format::Omp, home.join(".omp/sessions")),
         (Format::Opencode, opencode),
+        (
+            Format::Antigravity,
+            antigravity.join("conversation_summaries.db"),
+        ),
+        (
+            Format::Antigravity,
+            home.join(".gemini/antigravity-cli/conversation_summaries.db"),
+        ),
+        (Format::Omnigent, omnigent.join("chat.db")),
     ];
     if let Some(configured) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) {
         let sessions = PathBuf::from(configured).join("sessions");
@@ -1087,7 +1404,7 @@ fn extract_file(path: &Path, format: Format, id: String, bytes: u64) -> Result<(
                     }
                 }
             }
-            Format::Opencode => unreachable!(),
+            Format::Opencode | Format::Antigravity | Format::Omnigent => unreachable!(),
         }
     }
     if !canonical_messages && format == Format::Codex {
@@ -1201,6 +1518,43 @@ fn iso_millis(value: i64) -> String {
     chrono::DateTime::from_timestamp_millis(value)
         .map(|t| t.to_rfc3339())
         .unwrap_or_default()
+}
+fn iso_seconds(value: i64) -> String {
+    chrono::DateTime::from_timestamp(value, 0)
+        .map(|t| t.to_rfc3339())
+        .unwrap_or_default()
+}
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+fn normalize_timestamp(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((date, time)) = trimmed.split_once(' ')
+        && date.len() == 10
+        && date.as_bytes().get(4) == Some(&b'-')
+    {
+        return format!("{date}T{time}");
+    }
+    trimmed.to_owned()
+}
+fn antigravity_cwd(workspace_uris: &str) -> String {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(workspace_uris) else {
+        return String::new();
+    };
+    let Some(first) = items.iter().find_map(Value::as_str) else {
+        return String::new();
+    };
+    let path = first.strip_prefix("file://").unwrap_or(first);
+    path.replace("%20", " ")
 }
 
 fn opencode_text(

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Upgrade `model2vec-rs` to `0.6.0` with native `int8` table support and default to `minishlab/blink-multilingual-64M-int8` (64 MB int8, 100+ languages including Arabic and English).
+- Upgrade hybrid retrieval (schema 4): Porter stemming in `semantic_chunks_fts`, expanded English stopwords, bounded `semantic_weight` (`[0.25, 0.75]`), RRF + score-normalized fusion, title-cosine body enrichment, and multi-chunk + whole-session `sessions_fts` BM25 fusion.
+- Cache picker search results in a private per-session temp file (`AMS_PICKER_CACHE`) so preview cursor moves avoid reloading the model or re-running search, and validate empty semantic queries without loading weights.
+- Add read-only Antigravity (`~/.gemini/antigravity` and `~/.gemini/antigravity-cli` `conversation_summaries.db`) and Omnigent (`~/.omnigent/chat.db`) adapters with native `agy --conversation` and `omnigent resume` support.
 - Highlight the winning passage in the picker and expose word/semantic evidence in JSON.
 - Add Ctrl-R to resume from every picker; Enter returns the ID unless `--resume` is set. Disable selection while results reload.
 - Rank passages with BM25 and adaptive Model2Vec blending, using Unicode words, split identifiers, titles, and project context. Result limits no longer alter the ranked prefix.

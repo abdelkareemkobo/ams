@@ -11,6 +11,8 @@ pub enum Format {
     Codex,
     Opencode,
     Claude,
+    Antigravity,
+    Omnigent,
 }
 
 impl fmt::Display for Format {
@@ -21,6 +23,8 @@ impl fmt::Display for Format {
             Self::Codex => "codex",
             Self::Opencode => "opencode",
             Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+            Self::Omnigent => "omnigent",
         })
     }
 }
@@ -34,8 +38,10 @@ impl FromStr for Format {
             "codex" => Ok(Self::Codex),
             "opencode" => Ok(Self::Opencode),
             "claude" => Ok(Self::Claude),
+            "antigravity" | "agy" => Ok(Self::Antigravity),
+            "omnigent" => Ok(Self::Omnigent),
             _ => anyhow::bail!(
-                "unknown agent '{value}'; expected omp, pi, codex, opencode, or claude"
+                "unknown agent '{value}'; expected omp, pi, codex, opencode, claude, antigravity, or omnigent"
             ),
         }
     }

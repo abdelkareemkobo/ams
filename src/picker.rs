@@ -28,10 +28,16 @@ pub fn select(
     let executable = std::env::current_exe().context("locating ams for live picker search")?;
     let columns = terminal_columns();
     let query = initial_query.unwrap_or("");
+    let cache = tempfile::Builder::new()
+        .prefix("ams-picker-")
+        .suffix(".json")
+        .tempfile()
+        .context("creating private picker preview cache")?;
     // Run once before opening fzf so a missing index/model remains an actionable
     // error instead of an apparently empty interactive search.
     let initial = helper_command(&executable, db_path, query, semantic, model, format)
         .env("COLUMNS", list_columns(columns).to_string())
+        .env("AMS_PICKER_CACHE", cache.path())
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()
@@ -92,6 +98,7 @@ pub fn select(
         .arg(format!("--preview-window={preview_window}"))
         .env("AMS_PICKER_EXE", &executable)
         .env("AMS_PICKER_DB", db_path)
+        .env("AMS_PICKER_CACHE", cache.path())
         .env("AMS_PICKER_MODEL", model)
         .env(
             "AMS_PICKER_FORMAT",

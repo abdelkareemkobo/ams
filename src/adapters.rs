@@ -130,6 +130,9 @@ fn load_selected(path: &Path, selected: Format) -> Result<Session> {
                 "invalid OpenCode public JSON bundle (live databases require native export)",
             )?,
         ),
+        Format::Antigravity | Format::Omnigent => {
+            bail!("{selected} databases are searchable/resumable directly, not portable transfer inputs")
+        }
     }
 }
 
@@ -1238,8 +1241,11 @@ fn append_pi(
 
 pub fn render(session: &Session, target: Format, cwd: &str) -> Result<Rendered> {
     ensure!(
-        target != Format::Claude,
-        "Claude is searchable/readable; native Claude writing is unsupported"
+        !matches!(
+            target,
+            Format::Claude | Format::Antigravity | Format::Omnigent
+        ),
+        "{target} is searchable/readable; native {target} writing is unsupported"
     );
     ensure!(
         Path::new(cwd).is_absolute() && !cwd.contains('\0'),
@@ -1471,7 +1477,7 @@ pub fn render(session: &Session, target: Format, cwd: &str) -> Result<Rendered> 
             let path = PathBuf::from("exports").join(format!("{id}.json"));
             (bytes, path, vec!["--session".into(), id.clone()])
         }
-        Format::Claude => unreachable!(),
+        Format::Claude | Format::Antigravity | Format::Omnigent => unreachable!(),
     };
     Ok(Rendered {
         id,

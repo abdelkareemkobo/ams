@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 mod display;
 mod picker;
 
-const DEFAULT_MODEL: &str = "minishlab/potion-code-16M-v2";
+const DEFAULT_MODEL: &str = "minishlab/blink-multilingual-64M-int8";
 
 #[derive(Parser)]
 #[command(
@@ -328,8 +328,13 @@ fn resume_entry(entry: &Entry, print: bool, json_output: bool) -> Result<()> {
                 vec!["--session".into(), entry.native_id.clone()],
             )
         }
+        Format::Antigravity => (
+            "agy",
+            vec!["--conversation".into(), entry.native_id.clone()],
+        ),
+        Format::Omnigent => ("omnigent", vec!["resume".into(), entry.native_id.clone()]),
     };
-    let cwd = Path::new(&entry.cwd);
+    let cwd = (!entry.cwd.is_empty()).then(|| Path::new(&entry.cwd));
     if print {
         if json_output {
             return emit(&json!({"program": program, "args":args, "cwd":entry.cwd, "env":env}));
@@ -339,9 +344,13 @@ fn resume_entry(entry: &Entry, print: bool, json_output: bool) -> Result<()> {
             .map(|(k, v)| format!("{k}={}", shell_quote(v)))
             .collect::<Vec<_>>()
             .join(" ");
+        let prefix = if let Some(cwd) = cwd {
+            format!("cd -- {} && ", shell_quote(&cwd.to_string_lossy()))
+        } else {
+            String::new()
+        };
         println!(
-            "cd -- {} && {}{}{}",
-            shell_quote(&entry.cwd),
+            "{prefix}{}{}{}",
             if assignments.is_empty() {
                 String::new()
             } else {
@@ -354,14 +363,17 @@ fn resume_entry(entry: &Entry, print: bool, json_output: bool) -> Result<()> {
         );
         return Ok(());
     }
-    if !cwd.is_dir() {
-        bail!(
-            "recorded project directory no longer exists: {}; use ams resume --print to inspect",
-            clean(&entry.cwd, 200)
-        );
-    }
     let mut cmd = Command::new(program);
-    cmd.args(args).envs(env).current_dir(cwd);
+    cmd.args(args).envs(env);
+    if let Some(cwd) = cwd {
+        if !cwd.is_dir() {
+            bail!(
+                "recorded project directory no longer exists: {}; use ams resume --print to inspect",
+                clean(&entry.cwd, 200)
+            );
+        }
+        cmd.current_dir(cwd);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -379,6 +391,67 @@ fn resume_entry(entry: &Entry, print: bool, json_output: bool) -> Result<()> {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PickerCache {
+    query: String,
+    semantic: bool,
+    model: String,
+    format: Option<Format>,
+    entries: Vec<Entry>,
+}
+
+fn read_picker_cache(
+    query: &str,
+    semantic: bool,
+    model: &str,
+    format: Option<Format>,
+    id: &str,
+) -> Option<Entry> {
+    let path = std::env::var_os("AMS_PICKER_CACHE")?;
+    let bytes = std::fs::read(path).ok()?;
+    let cache: PickerCache = serde_json::from_slice(&bytes).ok()?;
+    if cache.query != query
+        || cache.semantic != semantic
+        || cache.model != model
+        || cache.format != format
+    {
+        return None;
+    }
+    cache.entries.into_iter().find(|entry| entry.id == id)
+}
+
+fn write_picker_cache(
+    query: &str,
+    semantic: bool,
+    model: &str,
+    format: Option<Format>,
+    entries: &[Entry],
+) {
+    let Some(path) = std::env::var_os("AMS_PICKER_CACHE").map(PathBuf::from) else {
+        return;
+    };
+    let payload = json!({
+        "query": query,
+        "semantic": semantic,
+        "model": model,
+        "format": format,
+        "entries": entries,
+    });
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && let Ok(mut temp) = tempfile::Builder::new()
+            .prefix(".ams-picker-")
+            .tempfile_in(parent)
+        && temp.write_all(&bytes).is_ok()
+        && temp.persist(&path).is_ok()
+    {
+        return;
+    }
+    let _ = std::fs::write(path, bytes);
+}
+
 fn search_picker_entries(
     db: &Catalog,
     query: &str,
@@ -389,24 +462,12 @@ fn search_picker_entries(
     if semantic {
         #[cfg(feature = "semantic")]
         {
-            // Validate explicit semantic opt-in even before the user types.
-            let entries = ams::semantic::search(
-                db,
-                if query.trim().is_empty() {
-                    "session"
-                } else {
-                    query
-                },
-                model,
-                format,
-                if query.trim().is_empty() { 0 } else { 100 },
-                true,
-            )?;
-            return if query.trim().is_empty() {
-                db.list(format, 100)
-            } else {
-                Ok(entries)
-            };
+            if query.trim().is_empty() {
+                // Validate explicit semantic opt-in without loading the model or scanning vectors.
+                ams::semantic::validate(db, model, format)?;
+                return db.list(format, 100);
+            }
+            return ams::semantic::search(db, query, model, format, 100, true);
         }
         #[cfg(not(feature = "semantic"))]
         {
@@ -475,7 +536,9 @@ fn target_home(format: Format) -> Result<PathBuf> {
                     .map(|profile| home.join(".omp/profiles").join(profile).join("agent"))
                     .unwrap_or_else(|| home.join(".omp/agent"))
             }),
-        Format::Claude => bail!("Claude is searchable/resumable, but not a migration target"),
+        Format::Claude | Format::Antigravity | Format::Omnigent => {
+            bail!("{format} is searchable/resumable, but not a migration target")
+        }
         Format::Opencode => bail!("use --output for an OpenCode public import bundle"),
     })
 }
@@ -701,23 +764,31 @@ fn run(cli: Cli) -> Result<()> {
             if !path.is_file() {
                 bail!("picker catalog is unavailable; run ams scan first");
             }
-            let db = Catalog::open(&path)?;
-            let entries = search_picker_entries(
-                &db,
-                query.as_deref().unwrap_or(""),
-                *semantic,
-                model,
-                *format,
-            )?;
+            let query_str = query.as_deref().unwrap_or("");
             let width = display::terminal_width();
             let mut out = io::stdout().lock();
             if let Some(id) = preview {
-                let entry = match entries.into_iter().find(|e| e.id == *id) {
-                    Some(entry) => entry,
-                    None => db.resolve(id)?,
+                if let Some(entry) = read_picker_cache(query_str, *semantic, model, *format, id) {
+                    display::picker_detail(&entry, &mut out, width)?;
+                    return Ok(());
+                }
+                let db = Catalog::open(&path)?;
+                let entry = if *semantic && !query_str.trim().is_empty() {
+                    match search_picker_entries(&db, query_str, *semantic, model, *format)?
+                        .into_iter()
+                        .find(|e| e.id == *id)
+                    {
+                        Some(entry) => entry,
+                        None => db.resolve(id)?,
+                    }
+                } else {
+                    db.resolve(id)?
                 };
                 display::picker_detail(&entry, &mut out, width)?;
             } else {
+                let db = Catalog::open(&path)?;
+                let entries = search_picker_entries(&db, query_str, *semantic, model, *format)?;
+                write_picker_cache(query_str, *semantic, model, *format, &entries);
                 for entry in entries {
                     writeln!(out, "{}\t{}", entry.id, display::picker_row(&entry, width))?;
                 }
@@ -759,6 +830,7 @@ fn run(cli: Cli) -> Result<()> {
                     if db.is_none() { db = Some(open_catalog(&cli,true)?); }
                     let e = db.as_ref().unwrap().resolve(source)?;
                     if e.status != "ok" { bail!("cannot migrate session with status {}", e.status); }
+                    if matches!(e.format, Format::Antigravity | Format::Omnigent) { bail!("live {} sessions are searchable/resumable directly, not portable transfer inputs", e.format); }
                     if e.format == Format::Opencode && e.path.extension().is_some_and(|x| x == "db" || x == "sqlite") { bail!("live OpenCode migration requires an export from its matching CLI; search/resume work directly, but transfer accepts exported JSON bundles"); }
                     if source_format.is_some_and(|f| f != e.format) { bail!("--from disagrees with catalog format"); }
                     Ok(Source {path:e.path,format:Some(e.format)})

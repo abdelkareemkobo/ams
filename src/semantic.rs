@@ -23,7 +23,7 @@ mod enabled {
     const CHUNK_CHARS: usize = 1800;
     const OVERLAP: usize = 200;
     const MAX_SEARCH_CHUNKS: usize = 2_000_000;
-    const TEXT_POLICY: &str = "model2vec-0.4/chars1800/overlap200/harness-clean-v2";
+    const TEXT_POLICY: &str = "model2vec-0.6/chars1800/overlap200/harness-clean-v2";
     const MODEL_LAYOUTS: [(&str, &str); 3] = [
         ("config.json", ""),
         ("config_sentence_transformers.json", ""),
@@ -212,7 +212,7 @@ mod enabled {
         if sentences.is_empty() {
             return Ok((String::new(), 0.0));
         }
-        let vectors = model.encode_with_args(&sentences, None, 64);
+        let vectors = model.encode_with_args(&sentences, None, 64, Some(true));
         let mut best = (0, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for (index, mut vector) in vectors.into_iter().enumerate() {
             normalize(&mut vector)?;
@@ -336,7 +336,7 @@ mod enabled {
                 "INSERT INTO embeddings(id,model,content_hash,chunk,vector) VALUES(?1,?2,?3,?4,?5)",
             )?;
             for (batch_index, batch) in chunks.chunks(64).enumerate() {
-                let vectors = model.encode_with_args(batch, None, 64);
+                let vectors = model.encode_with_args(batch, None, 64, Some(true));
                 if vectors.len() != batch.len() {
                     bail!("embedding model returned an invalid batch size");
                 }
@@ -365,17 +365,16 @@ mod enabled {
         )
     }
 
-    pub fn search(
+    pub fn validate(catalog: &Catalog, name: &str, format: Option<Format>) -> Result<()> {
+        let _ = validate_index(catalog, name, format)?;
+        Ok(())
+    }
+
+    fn validate_index(
         catalog: &Catalog,
-        query: &str,
         name: &str,
         format: Option<Format>,
-        limit: usize,
-        hybrid: bool,
-    ) -> Result<Vec<Entry>> {
-        if query.trim().is_empty() {
-            bail!("search query must not be empty");
-        }
+    ) -> Result<(String, Option<String>, i64)> {
         let stored_identity: Option<String> = catalog
             .db
             .query_row(
@@ -409,6 +408,21 @@ mod enabled {
                 "semantic brute-force search exceeds {MAX_SEARCH_CHUNKS} chunks; restrict --format"
             );
         }
+        Ok((stored_identity, format, count))
+    }
+
+    pub fn search(
+        catalog: &Catalog,
+        query: &str,
+        name: &str,
+        format: Option<Format>,
+        limit: usize,
+        hybrid: bool,
+    ) -> Result<Vec<Entry>> {
+        if query.trim().is_empty() {
+            bail!("search query must not be empty");
+        }
+        let (stored_identity, format, count) = validate_index(catalog, name, format)?;
         let (model, identity) = load_model(name)?;
         if identity != stored_identity {
             bail!(
@@ -438,13 +452,14 @@ mod enabled {
             }
         }
         let mut statement = catalog.db.prepare(
-            "SELECT v.id,v.vector,v.chunk,c.row_id FROM embeddings v JOIN entries e ON e.id=v.id
+            "SELECT v.id,v.vector,v.chunk,c.row_id,c.title_match FROM embeddings v JOIN entries e ON e.id=v.id
             JOIN semantic_chunks c ON c.id=v.id AND c.chunk=v.chunk
             WHERE v.model=?1 AND e.status='ok' AND v.content_hash=e.content_hash
             AND (?2 IS NULL OR e.format=?2) ORDER BY v.id,v.chunk",
         )?;
         let mut rows = statement.query(params![name, format])?;
         let mut sessions = Vec::<String>::new();
+        let mut title_cosines = Vec::<Option<f64>>::new();
         let mut scores = Vec::with_capacity(count as usize);
         while let Some(row) = rows.next()? {
             let id = row.get_ref(0)?.as_str()?;
@@ -453,8 +468,8 @@ mod enabled {
                 bail!("embedding dimensions do not match the current model; run ams embed again");
             }
             let (mut cosine, mut nonzero) = (0.0, false);
-            for (raw, query) in raw.chunks_exact(4).zip(&needle) {
-                let value = f32::from_le_bytes(raw.try_into().unwrap());
+            for (raw, query) in raw.as_chunks::<4>().0.iter().zip(&needle) {
+                let value = f32::from_le_bytes(*raw);
                 if !value.is_finite() {
                     bail!("invalid stored embedding; rebuild catalog embeddings");
                 }
@@ -466,17 +481,37 @@ mod enabled {
             }
             if sessions.last().is_none_or(|existing| existing != id) {
                 sessions.push(id.to_owned());
+                title_cosines.push(None);
+            }
+            let session_idx = sessions.len() - 1;
+            let title_match: bool = row.get(4)?;
+            if title_match {
+                title_cosines[session_idx] = Some(cosine);
             }
             let rowid = row.get(3)?;
             scores.push(ChunkScore {
-                session: sessions.len() - 1,
+                session: session_idx,
                 ordinal: usize::try_from(row.get::<_, i64>(2)?)
                     .context("invalid stored semantic chunk")?,
                 rowid,
+                title_match,
                 cosine,
                 lexical: words.get(&rowid).copied().unwrap_or(0.0),
                 score: cosine,
             });
+        }
+        // Enrich body chunk cosines with their session title cosine (if a title chunk
+        // exists) so body passages inherit topic/date/speaker context from the title.
+        for score in &mut scores {
+            if !score.title_match
+                && let Some(title_cos) = title_cosines[score.session]
+            {
+                let blended = 0.80 * score.cosine + 0.20 * title_cos;
+                if blended > score.cosine {
+                    score.cosine = blended;
+                    score.score = blended;
+                }
+            }
         }
         let mut semantic_weight = 1.0;
         if let Some(lexical) = &lexical {
@@ -496,12 +531,16 @@ mod enabled {
                 } else {
                     ""
                 };
-                semantic_weight =
+                // Keep both signals active: never collapse semantic weight to 0 when
+                // all query words appear in a chunk, nor starve lexical hits completely.
+                let raw_weight =
                     1.0 - lexical.coverage([passage.as_str(), topic, &lexical::project(&cwd)]);
+                semantic_weight = raw_weight.clamp(0.25, 0.75);
             }
             blend(&mut scores, semantic_weight);
         }
         let mut best = vec![None::<usize>; sessions.len()];
+        let mut second = vec![0.0_f64; sessions.len()];
         for (index, candidate) in scores.iter().enumerate() {
             if hybrid && candidate.score <= 0.0 {
                 continue;
@@ -512,14 +551,46 @@ mod enabled {
                     || candidate.score == scores[old].score
                         && candidate.ordinal < scores[old].ordinal
             }) {
+                if let Some(old) = *winner {
+                    second[candidate.session] = second[candidate.session].max(scores[old].score);
+                }
                 *winner = Some(index);
+            } else {
+                second[candidate.session] = second[candidate.session].max(candidate.score);
             }
         }
+        let mut doc_words = HashMap::<String, f64>::new();
+        if let Some(lexical) = &lexical
+            && !lexical.expression.is_empty()
+        {
+            let mut statement = catalog.db.prepare(
+                "SELECT e.id,-bm25(sessions_fts,0.0,2.0,1.0,0.5,0.5)
+                FROM sessions_fts JOIN entries e ON e.row_id=sessions_fts.rowid
+                WHERE sessions_fts MATCH ?1 AND e.status='ok' AND (?2 IS NULL OR e.format=?2)",
+            )?;
+            for row in statement.query_map(params![lexical.expression, format], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })? {
+                let (id, score) = row?;
+                doc_words.insert(id, score);
+            }
+        }
+        let doc_lex_max = doc_words.values().copied().fold(0.0_f64, f64::max);
         let mut ranked: Vec<_> = best.into_iter().flatten().collect();
         ranked.sort_unstable_by(|&a, &b| {
-            scores[b]
-                .score
-                .total_cmp(&scores[a].score)
+            let doc_a = if doc_lex_max > 0.0 {
+                doc_words.get(&sessions[scores[a].session]).copied().unwrap_or(0.0) / doc_lex_max
+            } else {
+                0.0
+            };
+            let doc_b = if doc_lex_max > 0.0 {
+                doc_words.get(&sessions[scores[b].session]).copied().unwrap_or(0.0) / doc_lex_max
+            } else {
+                0.0
+            };
+            let sa = scores[a].score + 0.15 * second[scores[a].session] + 0.15 * doc_a;
+            let sb = scores[b].score + 0.15 * second[scores[b].session] + 0.15 * doc_b;
+            sb.total_cmp(&sa)
                 .then_with(|| scores[a].session.cmp(&scores[b].session))
         });
         ranked
@@ -569,6 +640,7 @@ mod enabled {
         session: usize,
         ordinal: usize,
         rowid: i64,
+        title_match: bool,
         cosine: f64,
         lexical: f64,
         score: f64,
@@ -614,10 +686,31 @@ mod enabled {
         } else {
             1.0
         };
-        for score in scores {
-            let dense = ((score.cosine - median) / scale).clamp(0.0, 1.0);
+        // Compute rank-based RRF terms alongside score normalization so a single
+        // outlier BM25 or cosine spike cannot crush strong runner-up passages.
+        let n = scores.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by(|&a, &b| scores[b].cosine.total_cmp(&scores[a].cosine));
+        let mut dense_rrf = vec![0.0_f64; n];
+        const RRF_K: f64 = 60.0;
+        let rrf_top = 1.0 / (RRF_K + 1.0);
+        for (rank, &idx) in order.iter().enumerate() {
+            dense_rrf[idx] = (1.0 / (RRF_K + (rank + 1) as f64)) / rrf_top;
+        }
+        let mut sparse_rrf = vec![0.0_f64; n];
+        if lexical_maximum > 0.0 {
+            order.retain(|&idx| scores[idx].lexical > 0.0);
+            order.sort_unstable_by(|&a, &b| scores[b].lexical.total_cmp(&scores[a].lexical));
+            for (rank, &idx) in order.iter().enumerate() {
+                sparse_rrf[idx] = (1.0 / (RRF_K + (rank + 1) as f64)) / rrf_top;
+            }
+        }
+        for (idx, score) in scores.iter_mut().enumerate() {
+            let dense_norm = ((score.cosine - median) / scale).clamp(0.0, 1.0);
+            let dense = 0.7 * dense_norm + 0.3 * dense_rrf[idx];
             let sparse = if lexical_maximum > 0.0 {
-                score.lexical / lexical_maximum
+                let sparse_norm = score.lexical / lexical_maximum;
+                0.7 * sparse_norm + 0.3 * sparse_rrf[idx]
             } else {
                 0.0
             };
@@ -658,4 +751,4 @@ mod enabled {
 }
 
 #[cfg(feature = "semantic")]
-pub use enabled::{index, search};
+pub use enabled::{index, search, validate};

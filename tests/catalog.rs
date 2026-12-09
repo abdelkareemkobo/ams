@@ -513,3 +513,118 @@ fn editing_and_forgetting_sessions_remove_chunk_hits_even_when_rowids_are_reused
     assert!(hits("newgarden").is_empty());
     assert!(fs::read_to_string(source).unwrap().contains("newgarden"));
 }
+
+#[test]
+fn live_antigravity_indexes_summaries_and_fts_read_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("conversation_summaries.db");
+    let db = Connection::open(&source).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries(
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            preview TEXT NOT NULL DEFAULT '',
+            step_count INTEGER NOT NULL DEFAULT 0,
+            last_modified_time DATETIME NOT NULL,
+            workspace_uris TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE conversations_fts USING fts5(
+            conversation_id UNINDEXED,
+            chunk_index UNINDEXED,
+            user_body,
+            agent_body
+        );
+        INSERT INTO conversation_summaries VALUES(
+            'agy-conv-1', 'Hexagon profiling', 'short preview', 4,
+            '2026-12-08 20:41:24+00:00', '[\"file:///work/my%20app\"]'
+        );
+        INSERT INTO conversations_fts(conversation_id,chunk_index,user_body,agent_body)
+            VALUES('agy-conv-1', 0, 'check hexagonvtcm budget', 'measured 8mb on-chip sram');",
+    )
+    .unwrap();
+    drop(db);
+
+    let mut catalog = Catalog::open(&tmp.path().join("catalog.db")).unwrap();
+    let report = catalog
+        .scan(&[(Format::Antigravity, source.clone())], 1)
+        .unwrap();
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.errors, 0);
+    let hits = catalog
+        .find("hexagonvtcm", Some(Format::Antigravity), 10)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].native_id, "agy-conv-1");
+    assert_eq!(hits[0].cwd, "/work/my app");
+    assert_eq!(hits[0].started_at, "2026-12-08T20:41:24+00:00");
+    // Second scan is a no-op.
+    let second = catalog.scan(&[], 1).unwrap();
+    assert_eq!(second.scanned, 0);
+    assert_eq!(second.unchanged, 1);
+}
+
+#[test]
+fn live_omnigent_indexes_messages_and_excludes_tools_and_reasoning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("chat.db");
+    let db = Connection::open(&source).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversations(
+            id BLOB NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            title VARCHAR(768) NOT NULL DEFAULT ''
+        );
+        CREATE TABLE conversation_items(
+            id BLOB NOT NULL,
+            conversation_id BLOB NOT NULL,
+            created_at INTEGER NOT NULL,
+            position INTEGER NOT NULL,
+            data TEXT NOT NULL,
+            search_text TEXT NOT NULL,
+            type SMALLINT NOT NULL
+        );
+        CREATE TABLE conversation_labels(
+            conversation_id BLOB NOT NULL,
+            key VARCHAR(128) NOT NULL,
+            value VARCHAR(256) NOT NULL
+        );
+        INSERT INTO conversations VALUES(X'0102030405060708090a0b0c0d0e0f10', 1796830000, 1796830200, 'Multilingual search');
+        INSERT INTO conversation_labels VALUES(X'0102030405060708090a0b0c0d0e0f10', 'import.original_workspace', '/work/ams');
+        INSERT INTO conversation_items VALUES(
+            X'aa', X'0102030405060708090a0b0c0d0e0f10', 1796830001, 1,
+            '{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"find arabicterm العربية\"}]}',
+            'find arabicterm العربية', 1
+        );
+        INSERT INTO conversation_items VALUES(
+            X'bb', X'0102030405060708090a0b0c0d0e0f10', 1796830002, 2,
+            '{\"output\":\"secrettooloutput\"}',
+            'secrettooloutput', 3
+        );
+        INSERT INTO conversation_items VALUES(
+            X'cc', X'0102030405060708090a0b0c0d0e0f10', 1796830003, 3,
+            '{\"content\":[{\"type\":\"reasoning_text\",\"text\":\"privatethought\"}]}',
+            'privatethought', 4
+        );",
+    )
+    .unwrap();
+    drop(db);
+
+    let mut catalog = Catalog::open(&tmp.path().join("catalog.db")).unwrap();
+    let report = catalog
+        .scan(&[(Format::Omnigent, source.clone())], 1)
+        .unwrap();
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.errors, 0);
+    let hits = catalog
+        .find("arabicterm", Some(Format::Omnigent), 10)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].native_id, "0102030405060708090a0b0c0d0e0f10");
+    assert_eq!(hits[0].cwd, "/work/ams");
+    assert!(catalog.find("secrettooloutput", None, 10).unwrap().is_empty());
+    assert!(catalog.find("privatethought", None, 10).unwrap().is_empty());
+    let second = catalog.scan(&[], 1).unwrap();
+    assert_eq!(second.scanned, 0);
+    assert_eq!(second.unchanged, 1);
+}

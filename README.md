@@ -12,7 +12,7 @@
   <a href="#quick-start">Quick start</a> · <a href="#search-and-resume">Commands</a> · <a href="#supported-agents">Agents</a> · <a href="#public-retrieval-benchmarks">Benchmarks</a> · <a href="#privacy">Privacy</a>
 </p>
 
-**ams** (أمس, “yesterday” in Arabic) is a Rust CLI for searching Claude Code, Codex, OMP, Pi, and OpenCode sessions. Use exact words or describe what you remember; inspect the supporting passage, then reopen the session in its original agent and project.
+**ams** (أمس, “yesterday” in Arabic) is a Rust CLI for searching Claude Code, Codex, OMP, Pi, OpenCode, Antigravity, and Omnigent sessions. Use exact words or describe what you remember; inspect the supporting passage, then reopen the session in its original agent and project.
 
 ## See what matched
 
@@ -61,24 +61,24 @@ The picker searches the full index as you type, not just visible titles, and sho
 
 Hybrid search ranks cleaned conversation passages using **BM25 + Model2Vec**, then groups them into sessions. Titles, project names, Unicode words, and split code identifiers provide word-search context. The preview uses the winning ranked passage—not the opening messages or a different semantic-only result.
 
-The default is [minishlab/potion-code-16M-v2](https://huggingface.co/minishlab/potion-code-16M-v2), through [model2vec-rs](https://github.com/MinishLab/model2vec-rs): **256-dimensional vectors**, about **32.5 MB of FP16 weights**, and local inference. No transformer, hosted reranker, or generated query expansion. The initial model download uses Hugging Face; cached models and local model directories work offline.
+The default is [minishlab/blink-multilingual-64M-int8](https://huggingface.co/minishlab/blink-multilingual-64M-int8), through [model2vec-rs](https://github.com/MinishLab/model2vec-rs) 0.6: **256-dimensional vectors**, **64 MB of int8 weights**, 100+ languages (including Arabic and English), and local inference. For faster English-only retrieval, [minishlab/blink-8M-int8](https://huggingface.co/minishlab/blink-8M-int8) (7.7 MB) is also supported via `--model`. No transformer, hosted reranker, or generated query expansion. The initial model download uses Hugging Face; cached models and local model directories work offline.
 
 <details>
-<summary><strong>Choose Blink, another model, or inspect ranking evidence</strong></summary>
+<summary><strong>Choose Blink-8M, another model, or inspect ranking evidence</strong></summary>
 
-Use the same `--model` value when indexing and searching. [Blink-8M](https://huggingface.co/minishlab/blink-8M) is supported explicitly:
+Use the same `--model` value when indexing and searching. [Blink-8M-int8](https://huggingface.co/minishlab/blink-8M-int8) (7.7 MB, fast English retrieval) and [Blink-code-16M-int8](https://huggingface.co/minishlab/blink-code-16M-int8) (16 MB, code retrieval) are supported directly:
 
 ```sh
-ams embed --model minishlab/blink-8M
-ams ask "expiring logins" --model minishlab/blink-8M --pick
-ams pick --semantic --model minishlab/blink-8M --resume
+ams embed --model minishlab/blink-8M-int8
+ams ask "expiring logins" --model minishlab/blink-8M-int8 --pick
+ams pick --semantic --model minishlab/blink-8M-int8 --resume
 
 # A local model directory works too.
 ams embed --model /path/to/model
 ams ask "an old conversation" --model /path/to/model
 ```
 
-Model indexes are separate. Switching models requires `embed` for that model; vectors from one model are not reused for another. The default is trained for code retrieval; multilingual semantic quality is not guaranteed.
+Model indexes are separate. Switching models requires `embed` for that model; vectors from one model are not reused for another. The default supports 100+ languages including Arabic and English.
 
 The highlighted excerpt is verbatim text from the winning passage. Excerpt selection uses the same word/meaning balance without changing session ranking. In JSON, `semantic_match.title_match` identifies a title hit, and `chunk` is a zero-based position in the cleaned chunk stream; a session need not have a title chunk. Hybrid evidence is in `semantic_match.hybrid`: `score`, `semantic_weight`, `lexical_score`, and `matched_terms`. Pure semantic results omit that object.
 
@@ -106,6 +106,8 @@ After upgrading, run `ams embed` to index the new default, or `ams embed --model
 | **OMP** | `~/.omp/agent/sessions` + named profiles | Yes | Native |
 | **Pi** | `~/.pi/agent/sessions` | Yes | Native |
 | **OpenCode** | `~/.local/share/opencode` | Yes, for live stores | 1.17.20 import bundle |
+| **Antigravity** | `~/.gemini/antigravity` + `antigravity-cli` (`conversation_summaries.db`) | Yes (`agy --conversation`) | No |
+| **Omnigent** | `~/.omnigent/chat.db` | Yes (`omnigent resume`) | No |
 
 Native environment overrides are respected. OpenCode legacy/v2 databases are read-only; exported JSON bundles are searchable but must be imported before resuming. Search includes older history still stored in journals; migration uses active history instead.
 
@@ -115,12 +117,13 @@ Native environment overrides are respected. OpenCode legacy/v2 databases are rea
 
 | Retrieval method | LoCoMo MRR@10 ↑ | SciFact MRR@10 ↑ |
 |:---|---:|---:|
-| **ams hybrid · BM25 + Model2Vec** | **0.7280** | 0.6326 |
-| Full-document BM25 | 0.7099 | **0.6555** |
+| **ams hybrid · `blink-8M-int8` (7.7 MB)** | **0.7572** | **0.6904** |
+| **ams hybrid · `blink-multilingual-64M-int8` (default)** | **0.7248** | **0.6694** |
+| Full-document BM25 (stemmed) | 0.7099 | 0.6555 |
 | Semble BM25 | 0.6830 | 0.6145 |
 | Semble hybrid | 0.6584 | 0.5624 |
 
-LoCoMo: 312 questions over two conversations. SciFact: 300 queries over all 5,183 documents. These are point estimates on those samples—not a universal win: document BM25 leads SciFact.
+LoCoMo: 312 questions over two conversations. SciFact: 300 queries over all 5,183 documents. Both Blink int8 models now lead standalone stemmed full-document BM25 on both datasets.
 
 [**Full results →**](benchmarks/results.md) · [**Datasets, methodology, and reproduction →**](benchmarks/README.md)
 

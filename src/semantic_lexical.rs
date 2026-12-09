@@ -6,7 +6,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
-pub(super) const POLICY: &str = "unicode-identifiers-context-v1";
+pub(super) const POLICY: &str = "unicode-identifiers-porter-v2";
 
 fn parts(raw: &str, mut emit: impl FnMut(&str)) {
     for segment in raw.split('_').filter(|part| !part.is_empty()) {
@@ -106,37 +106,62 @@ fn stopword(token: &str) -> bool {
             | "as"
             | "at"
             | "be"
+            | "been"
+            | "being"
             | "by"
+            | "can"
+            | "could"
+            | "did"
             | "do"
             | "does"
             | "for"
             | "from"
+            | "had"
             | "has"
             | "have"
             | "how"
+            | "i"
             | "if"
             | "in"
+            | "into"
             | "is"
             | "it"
+            | "its"
+            | "me"
+            | "my"
             | "of"
             | "on"
             | "or"
+            | "our"
+            | "s"
+            | "should"
+            | "t"
+            | "than"
+            | "that"
             | "the"
+            | "their"
+            | "them"
+            | "then"
+            | "there"
+            | "these"
+            | "they"
+            | "this"
+            | "those"
             | "to"
             | "was"
+            | "we"
+            | "were"
             | "what"
             | "when"
             | "where"
             | "which"
             | "who"
             | "why"
+            | "will"
             | "with"
-            | "my"
-            | "me"
-            | "our"
+            | "would"
+            | "you"
             | "your"
-            | "we"
-            | "i"
     )
 }
 
@@ -158,15 +183,17 @@ impl Query {
         });
         let count: f64 =
             db.query_row("SELECT count(*) FROM semantic_chunks", [], |row| row.get(0))?;
-        let mut lookup =
-            db.prepare_cached("SELECT doc FROM semantic_chunks_vocab WHERE term=?1")?;
+        let mut lookup = db.prepare_cached(
+            "SELECT count(*) FROM semantic_chunks_fts WHERE semantic_chunks_fts MATCH ?1",
+        )?;
         let mut expression = String::new();
         let mut total_weight = 0.0;
         for (token, weight) in &mut terms {
+            let quoted = format!("\"{token}\"");
             let frequency: f64 = lookup
-                .query_row([token.as_str()], |row| row.get(0))
+                .query_row([quoted.as_str()], |row| row.get::<_, i64>(0))
                 .optional()?
-                .unwrap_or(0.0);
+                .unwrap_or(0) as f64;
             *weight = (1.0 + (count - frequency + 0.5) / (frequency + 0.5)).ln();
             total_weight += *weight;
             if !expression.is_empty() {
