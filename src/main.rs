@@ -5,6 +5,7 @@ use std::{
 };
 
 use ams::{
+    activity::{Filter, Message},
     adapters,
     catalog::{self, Catalog, Entry},
     model::Format,
@@ -45,6 +46,29 @@ struct Cli {
     command: Option<Commands>,
 }
 
+#[derive(clap::Args)]
+struct ActivityFilter {
+    /// Last active at or after 24h, 7d, today, yesterday, a local date or RFC3339 time
+    #[arg(long)]
+    since: Option<String>,
+    /// Exclusive upper bound on last activity, same syntax as --since
+    #[arg(long)]
+    until: Option<String>,
+    /// Project name in the directory or title; use a full path for directory-only matching
+    #[arg(long)]
+    project: Option<String>,
+}
+
+impl ActivityFilter {
+    fn parse(&self) -> Result<Filter> {
+        Filter::new(
+            self.since.as_deref(),
+            self.until.as_deref(),
+            self.project.as_deref(),
+        )
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Incrementally index readable conversations; persist explicitly added roots
@@ -65,6 +89,8 @@ enum Commands {
     #[command(visible_alias = "search", visible_alias = "f")]
     Find {
         query: String,
+        #[command(flatten)]
+        filter: ActivityFilter,
         #[arg(long, value_enum)]
         format: Option<Format>,
         #[arg(short = 'n', long, default_value_t = 20)]
@@ -79,13 +105,41 @@ enum Commands {
     /// List recent indexed sessions
     #[command(visible_alias = "list")]
     Ls {
+        #[command(flatten)]
+        filter: ActivityFilter,
         #[arg(long, value_enum)]
         format: Option<Format>,
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
     },
-    /// Show indexed location, native identity, status, and bounded preview
-    Show { id: String },
+    /// Group active sessions by project, folding mirrored native IDs
+    Activity {
+        #[command(flatten)]
+        filter: ActivityFilter,
+        #[arg(long, value_enum)]
+        format: Option<Format>,
+        /// Short titles and minimal metadata for a quick review
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Read indexed messages after a catalog cursor, in ingestion order
+    Changes {
+        /// Cursor from activity or the previous page (0 starts from the beginning)
+        #[arg(long)]
+        after: i64,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show session details, or extract recent readable messages
+    Show {
+        id: String,
+        /// Most recent N matching messages, in conversation order
+        #[arg(long)]
+        last: Option<usize>,
+        /// Only this role (defaults to the last 20 matches)
+        #[arg(long,value_parser=["user","assistant","unknown"])]
+        role: Option<String>,
+    },
     /// Search the full index interactively, with a separate session preview
     Pick {
         query: Option<String>,
@@ -217,8 +271,13 @@ fn open_catalog(cli: &Cli, auto_scan: bool) -> Result<Catalog> {
     let path = db_path(cli)?;
     let fresh = !path.exists();
     let mut db = Catalog::open(&path)?;
-    if auto_scan && (cli.refresh || fresh) {
-        let report = db.scan(&catalog::default_roots(), workers(cli.jobs))?;
+    if auto_scan && (cli.refresh || fresh || db.needs_activity_scan()?) {
+        let roots = if cli.refresh || fresh {
+            catalog::default_roots()
+        } else {
+            Vec::new()
+        };
+        let report = db.scan(&roots, workers(cli.jobs))?;
         eprintln!(
             "Indexed {} files ({} changed, {} errors).",
             report.files_seen, report.scanned, report.errors
@@ -258,6 +317,82 @@ fn print_entries(entries: &[Entry], json_output: bool, details: bool) -> Result<
         display::terminal_width(),
         details,
     )?;
+    Ok(())
+}
+
+fn print_messages(messages: &[Message]) {
+    for message in messages {
+        println!(
+            "{} {} {}: {}",
+            message.seq,
+            clean(&message.id, 12),
+            message.role,
+            clean(&message.text, message.text.len())
+        );
+    }
+}
+
+fn print_activity(
+    mut report: ams::activity::Activity,
+    json_output: bool,
+    compact: bool,
+) -> Result<()> {
+    if compact {
+        for s in report.projects.values_mut().flatten() {
+            s.title = clean(&s.title, 80);
+        }
+    }
+    if json_output {
+        if compact {
+            serde_json::to_writer(io::stdout().lock(), &report)?;
+            println!();
+            return Ok(());
+        }
+        return emit(&report);
+    }
+    for (project, sessions) in report.projects {
+        println!(
+            "{}",
+            if project.is_empty() {
+                "(unknown project)".into()
+            } else {
+                clean(&project, 180)
+            }
+        );
+        for s in sessions {
+            let kind = if s.is_subagent {
+                "child"
+            } else if s.resumed == Some(true) {
+                "resumed"
+            } else {
+                ""
+            };
+            let label = if kind.is_empty() {
+                String::new()
+            } else {
+                format!(" [{kind}]")
+            };
+            println!(
+                "  {} {}{}  {}",
+                &s.id[..12],
+                s.format,
+                label,
+                clean(&s.title, 180)
+            );
+            if !compact {
+                println!(
+                    "    {}  {}  {} extra copies",
+                    clean(&s.last_activity_at, 40),
+                    clean(&s.native_id, 120),
+                    s.mirrors.len()
+                );
+                if let Some(parent) = s.parent_id {
+                    println!("    parent: {}", clean(&parent, 120));
+                }
+            }
+        }
+    }
+    println!("cursor: {}", report.cursor);
     Ok(())
 }
 
@@ -312,7 +447,16 @@ fn resume_entry(entry: &Entry, print: bool, json_output: bool) -> Result<()> {
                     home.to_string_lossy().into_owned(),
                 ));
             }
-            ("claude", vec!["--resume".into(), entry.native_id.clone()])
+            // Claude sidechains share a resumable parent, not a standalone session.
+            let native_id = if entry.is_subagent && entry.native_id.contains("/agent-") {
+                entry
+                    .parent_id
+                    .as_ref()
+                    .context("missing Claude parent session")?
+            } else {
+                &entry.native_id
+            };
+            ("claude", vec!["--resume".into(), native_id.clone()])
         }
         Format::Opencode => {
             if entry.path.extension().is_some_and(|e| e == "json") {
@@ -475,10 +619,15 @@ fn search_picker_entries(
             bail!("this binary was built without semantic support");
         }
     }
+    let filter: Filter = std::env::var("AMS_PICKER_FILTER")
+        .ok()
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?
+        .unwrap_or_default();
     if query.trim().is_empty() {
-        db.list(format, 100)
+        db.list_filtered(format, 100, &filter)
     } else {
-        db.find(query, format, 100)
+        db.find_filtered(query, format, 100, false, &filter)
     }
 }
 
@@ -499,9 +648,20 @@ fn selected_entry(
     model: &str,
     format: Option<Format>,
 ) -> Result<Option<(Entry, bool)>> {
-    picker::select(&db_path(cli)?, query, semantic, model, format)?
-        .map(|selection| Ok((db.resolve(&selection.id)?, selection.resume)))
-        .transpose()
+    let filter = match &cli.command {
+        Some(Commands::Find { filter, .. }) => filter.parse()?,
+        _ => Filter::default(),
+    };
+    picker::select(
+        &db_path(cli)?,
+        query,
+        semantic,
+        model,
+        format,
+        &serde_json::to_string(&filter)?,
+    )?
+    .map(|selection| Ok((db.resolve(&selection.id)?, selection.resume)))
+    .transpose()
 }
 
 struct Source {
@@ -636,6 +796,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Some(Commands::Find {
             query,
+            filter,
             format,
             limit,
             titles_only,
@@ -653,26 +814,62 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
             } else {
-                let entries = if *titles_only {
-                    db.find_titles(query, *format, *limit)?
-                } else {
-                    db.find(query, *format, *limit)?
-                };
+                let entries =
+                    db.find_filtered(query, *format, *limit, *titles_only, &filter.parse()?)?;
                 print_entries(&entries, cli.json, cli.details)?;
             }
         }
-        Some(Commands::Ls { format, limit }) => {
+        Some(Commands::Ls {
+            format,
+            limit,
+            filter,
+        }) => {
+            let filter = filter.parse()?;
             let db = open_catalog(&cli, true)?;
-            print_entries(&db.list(*format, *limit)?, cli.json, cli.details)?;
+            print_entries(
+                &db.list_filtered(*format, *limit, &filter)?,
+                cli.json,
+                cli.details,
+            )?;
+        }
+        Some(Commands::Activity {
+            filter,
+            format,
+            compact,
+        }) => {
+            let filter = filter.parse()?;
+            let db = open_catalog(&cli, true)?;
+            print_activity(db.activity(&filter, *format)?, cli.json, *compact)?;
+        }
+        Some(Commands::Changes { after, limit }) => {
+            let db = open_catalog(&cli, true)?;
+            let page = db.changes(*after, *limit)?;
+            if cli.json {
+                emit(&page)?;
+            } else {
+                print_messages(&page.messages);
+                println!(
+                    "cursor: {}{}",
+                    page.next_cursor,
+                    if page.has_more { " (more)" } else { "" }
+                );
+            }
         }
         None => {
             let db = open_catalog(&cli, true)?;
             print_entries(&db.list(None, 20)?, cli.json, cli.details)?;
         }
-        Some(Commands::Show { id }) => {
+        Some(Commands::Show { id, last, role }) => {
             let db = open_catalog(&cli, true)?;
             let entry = db.resolve(id)?;
-            if cli.json {
+            if last.is_some() || role.is_some() {
+                let messages = db.messages(&entry.id, role.as_deref(), last.unwrap_or(20))?;
+                if cli.json {
+                    emit(&messages)?;
+                } else {
+                    print_messages(&messages);
+                }
+            } else if cli.json {
                 emit(&entry)?;
             } else {
                 display::detail(&entry, &mut io::stdout().lock(), display::terminal_width())?;

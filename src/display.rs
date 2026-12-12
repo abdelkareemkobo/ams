@@ -166,13 +166,26 @@ fn detail_inner(
     for (label, value) in [
         ("Session", entry.title.as_str()),
         ("Agent", &entry.format.to_string()),
-        ("Date", entry.started_at.as_str()),
+        ("Started", entry.started_at.as_str()),
+        ("Last activity", entry.last_activity_at.as_str()),
         ("Project", entry.cwd.as_str()),
         ("Status", entry.status.as_str()),
     ] {
         let value = field_text(value);
         let value = if value.is_empty() { "—" } else { &value };
         write_wrapped(out, &format!("{label}: {value}"), width, false, None)?;
+    }
+    if entry.is_subagent {
+        writeln!(out, "Subagent: yes")?;
+    }
+    if let Some(parent) = &entry.parent_id {
+        write_wrapped(
+            out,
+            &format!("Parent: {}", field_text(parent)),
+            width,
+            false,
+            None,
+        )?;
     }
     if let Some(error) = &entry.error {
         write_wrapped(
@@ -274,7 +287,7 @@ fn render_row(entry: Option<&Entry>, columns: &[(Column, usize)], home: Option<&
             (None, Column::Session) => "SESSION".into(),
             (Some(entry), Column::Id) => take_cells(&single_line(&entry.id), width),
             (Some(entry), Column::Agent) => entry.format.to_string(),
-            (Some(entry), Column::Date) => date(&entry.started_at).into(),
+            (Some(entry), Column::Date) => date(&entry.last_activity_at).into(),
             (Some(entry), Column::Project) => project(&entry.cwd, home, width),
             (Some(entry), Column::Session) => {
                 let title = single_line(&entry.title);
@@ -503,6 +516,9 @@ mod tests {
             title: "Fix 👩‍💻 e\u{301} 界 project indexing".into(),
             cwd: "/srv/work/projects/session-finder".into(),
             started_at: "2026-11-10T18:24:16.000Z".into(),
+            last_activity_at: "2026-11-10T18:24:16.000Z".into(),
+            is_subagent: false,
+            parent_id: None,
             bytes: 42,
             status: "ok".into(),
             error: None,

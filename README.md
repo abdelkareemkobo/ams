@@ -55,6 +55,32 @@ The picker searches the full index as you type, not just visible titles, and sho
 
 `find` matches whole words in readable conversation text, titles, project paths, or native IDs; it does not do substring or typo matching. Use distinctive words with `find`, or a question/detailed description with `ask`. Check the excerpt before resuming, especially for conditions such as “without” or “instead of”.
 
+## Recent activity without a model
+
+```sh
+ams ls --since 24h
+ams ls --since 7d --project gpuvec
+ams find "benchmark" --since 30d
+ams ls --since yesterday --until today --json
+ams --refresh activity --since 24h --compact
+ams show SESSION_ID --last 5
+ams show SESSION_ID --role user --last 3 --json
+```
+
+`ls`, `find` (including `--pick`) and `activity` filter by **last activity**, not just session creation. `--since` is inclusive, `--until` exclusive. Use elapsed `m`, `h`, `d` or `w`, `today`, `yesterday`, local `YYYY-MM-DD` midnight, or RFC3339 with an offset. Unknown times are excluded from bounded searches. `--project gpuvec` matches a directory component or a whole phrase in the title, so sessions launched from a shared workspace are included. Use an absolute path to match just that directory and its descendants.
+
+`activity` groups healthy sessions by working directory, folds matching agent/native IDs, and lists the other catalog IDs in `mirrors` in JSON. Copies may differ; `ls` and `show` keep all sources accessible. A session is marked `resumed` when it started before the window. Missing start or parent metadata stays unknown. Subagents with known identities remain separate. `--compact` shortens titles and hides extra detail in the terminal.
+
+```sh
+cursor=$(ams --refresh activity --since 24h --json | jq -r .cursor)
+# After more work, page through the new indexed messages:
+ams --refresh changes --after "$cursor" --json
+```
+
+Save `next_cursor` after processing each page; repeat while `has_more` is true. Cursors are catalog-wide ingestion positions, not dates or per-project bookmarks. `--after 0` starts from the beginning. Pages default to 20 messages (`-n` to change). Each row identifies the source catalog ID and zero-based message ordinal. Copies are distinct in this feed. Appending preserves previous positions; editing history replaces the suffix from the first changed message. This is not a deletion log. Reset the cursor if you rebuild the catalog.
+
+`show --role user|assistant|unknown` filters before `--last` (default 20) and prints in conversation order. Antigravity supplies indexed text chunks rather than exact message boundaries; previews without a role use `unknown`. Extracts can include private text. Use `ams scan` or `--refresh` for new activity. Upgrading an older catalog rebuilds message boundaries from registered sources on first use; older binaries cannot open the upgraded catalog.
+
 ## Local by design
 
 <p align="center"><img src="assets/local-first.svg" width="900" alt="Five agent stores on your machine, indexed locally with SQLite, BM25, and Model2Vec; sessions resume in their original agents"></p>

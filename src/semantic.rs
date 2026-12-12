@@ -579,12 +579,20 @@ mod enabled {
         let mut ranked: Vec<_> = best.into_iter().flatten().collect();
         ranked.sort_unstable_by(|&a, &b| {
             let doc_a = if doc_lex_max > 0.0 {
-                doc_words.get(&sessions[scores[a].session]).copied().unwrap_or(0.0) / doc_lex_max
+                doc_words
+                    .get(&sessions[scores[a].session])
+                    .copied()
+                    .unwrap_or(0.0)
+                    / doc_lex_max
             } else {
                 0.0
             };
             let doc_b = if doc_lex_max > 0.0 {
-                doc_words.get(&sessions[scores[b].session]).copied().unwrap_or(0.0) / doc_lex_max
+                doc_words
+                    .get(&sessions[scores[b].session])
+                    .copied()
+                    .unwrap_or(0.0)
+                    / doc_lex_max
             } else {
                 0.0
             };

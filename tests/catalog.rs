@@ -556,7 +556,10 @@ fn live_antigravity_indexes_summaries_and_fts_read_only() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].native_id, "agy-conv-1");
     assert_eq!(hits[0].cwd, "/work/my app");
-    assert_eq!(hits[0].started_at, "2026-12-08T20:41:24+00:00");
+    assert!(hits[0].started_at.is_empty());
+    assert_eq!(hits[0].last_activity_at, "2026-12-08T20:41:24.000000000Z");
+    let answer = catalog.messages(&hits[0].id, Some("assistant"), 1).unwrap();
+    assert_eq!(answer[0].text, "measured 8mb on-chip sram");
     // Second scan is a no-op.
     let second = catalog.scan(&[], 1).unwrap();
     assert_eq!(second.scanned, 0);
@@ -622,7 +625,12 @@ fn live_omnigent_indexes_messages_and_excludes_tools_and_reasoning() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].native_id, "0102030405060708090a0b0c0d0e0f10");
     assert_eq!(hits[0].cwd, "/work/ams");
-    assert!(catalog.find("secrettooloutput", None, 10).unwrap().is_empty());
+    assert!(
+        catalog
+            .find("secrettooloutput", None, 10)
+            .unwrap()
+            .is_empty()
+    );
     assert!(catalog.find("privatethought", None, 10).unwrap().is_empty());
     let second = catalog.scan(&[], 1).unwrap();
     assert_eq!(second.scanned, 0);

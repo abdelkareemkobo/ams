@@ -131,7 +131,9 @@ fn load_selected(path: &Path, selected: Format) -> Result<Session> {
             )?,
         ),
         Format::Antigravity | Format::Omnigent => {
-            bail!("{selected} databases are searchable/resumable directly, not portable transfer inputs")
+            bail!(
+                "{selected} databases are searchable/resumable directly, not portable transfer inputs"
+            )
         }
     }
 }

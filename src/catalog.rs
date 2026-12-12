@@ -1,3 +1,4 @@
+use crate::activity::{Filter, Transcript};
 use crate::model::Format;
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
@@ -20,6 +21,9 @@ pub struct Entry {
     pub title: String,
     pub cwd: String,
     pub started_at: String,
+    pub last_activity_at: String,
+    pub parent_id: Option<String>,
+    pub is_subagent: bool,
     pub bytes: u64,
     pub status: String,
     pub error: Option<String>,
@@ -65,7 +69,7 @@ pub struct Catalog {
     pub(crate) db: Connection,
 }
 
-const COLUMNS: &str = "e.id,e.format,e.native_id,e.path,e.title,e.cwd,e.started_at,e.bytes,e.status,e.error,e.summary";
+const COLUMNS: &str = "e.id,e.format,e.native_id,e.path,e.title,e.cwd,e.started_at,e.bytes,e.status,e.error,e.summary,e.last_activity_at,e.parent_id,e.is_subagent";
 
 impl Catalog {
     pub fn open(path: &Path) -> Result<Self> {
@@ -104,7 +108,7 @@ impl Catalog {
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 4 {
+        if version > 5 {
             bail!("catalog schema {version} is newer than this ams binary supports");
         }
         if version == 0
@@ -170,7 +174,37 @@ impl Catalog {
                 PRAGMA user_version=4;
                 COMMIT;")?;
         }
+        if version < 5 {
+            db.execute_batch("BEGIN IMMEDIATE")?;
+            if !table_columns(&db, "entries")?.contains("last_activity_at") {
+                // Invalidate only the scan cache. Native timestamps and roles cannot be
+                // reconstructed from the concatenated v4 preview. Keep the search indexes.
+                db.execute_batch("ALTER TABLE entries ADD COLUMN last_activity_at TEXT;
+                    ALTER TABLE entries ADD COLUMN parent_id TEXT;
+                    ALTER TABLE entries ADD COLUMN is_subagent INTEGER NOT NULL DEFAULT 0;
+                    UPDATE entries SET fingerprint='', started_at=CASE WHEN format='antigravity' THEN '' ELSE started_at END;")?;
+            }
+            db.execute_batch(
+                "CREATE INDEX IF NOT EXISTS entries_active ON entries(last_activity_at DESC,id);
+                CREATE TABLE IF NOT EXISTS messages(
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entry INTEGER NOT NULL REFERENCES entries(row_id) ON DELETE CASCADE,
+                    ordinal INTEGER NOT NULL, role TEXT NOT NULL,
+                    start_byte INTEGER NOT NULL,end_byte INTEGER NOT NULL,
+                    UNIQUE(entry,ordinal));
+                PRAGMA user_version=5;
+                COMMIT;",
+            )?;
+        }
         Ok(Self { db })
+    }
+
+    pub fn needs_activity_scan(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE last_activity_at IS NULL AND status='ok')",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn roots(&self) -> Result<Vec<(Format, PathBuf)>> {
@@ -404,7 +438,7 @@ impl Catalog {
                                 0,
                                 "source metadata unavailable",
                             ),
-                            "",
+                            &Transcript::default(),
                             "",
                             "",
                         )?;
@@ -426,17 +460,17 @@ impl Catalog {
                 for (path, id, fingerprint, bytes, parsed) in extracted {
                     report.scanned += 1;
                     match parsed {
-                        Ok((entry, text)) => self.store(
+                        Ok((entry, transcript)) => self.store(
                             &entry,
-                            &text,
+                            &transcript,
                             fingerprint,
-                            &content_hash(&entry.title, &text),
+                            &content_hash(&entry.title, &transcript.text),
                         )?,
                         Err(error) => {
                             report.errors += 1;
                             self.store(
                                 &failed_entry(format, path, id.clone(), *bytes, &error.to_string()),
-                                "",
+                                &Transcript::default(),
                                 fingerprint,
                                 "",
                             )?;
@@ -482,18 +516,29 @@ impl Catalog {
         Ok(())
     }
 
-    fn store(&mut self, entry: &Entry, text: &str, fingerprint: &str, hash: &str) -> Result<()> {
+    fn store(
+        &mut self,
+        entry: &Entry,
+        transcript: &Transcript,
+        fingerprint: &str,
+        hash: &str,
+    ) -> Result<()> {
         let tx = &self.db;
-        tx.execute("INSERT INTO entries(id,format,native_id,path,title,cwd,started_at,bytes,status,error,summary,search_text,fingerprint,content_hash)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+        let keep = transcript.unchanged_prefix(tx, &entry.id)?;
+        let last = transcript.activity_time(&entry.started_at);
+        let row_id: i64 = tx.query_row("INSERT INTO entries(id,format,native_id,path,title,cwd,started_at,bytes,status,error,summary,search_text,fingerprint,content_hash,last_activity_at,parent_id,is_subagent)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
             ON CONFLICT(id) DO UPDATE SET
             native_id=CASE WHEN excluded.native_id='' THEN entries.native_id ELSE excluded.native_id END,
             title=CASE WHEN excluded.status='error' THEN entries.title ELSE excluded.title END,
             cwd=CASE WHEN excluded.cwd='' THEN entries.cwd ELSE excluded.cwd END,
-            started_at=CASE WHEN excluded.started_at='' THEN entries.started_at ELSE excluded.started_at END,
+            started_at=CASE WHEN excluded.status='error' THEN entries.started_at ELSE excluded.started_at END,
+            last_activity_at=excluded.last_activity_at,parent_id=excluded.parent_id,is_subagent=excluded.is_subagent,
             bytes=excluded.bytes,status=excluded.status,error=excluded.error,
-            summary=excluded.summary,search_text=excluded.search_text,fingerprint=excluded.fingerprint,content_hash=excluded.content_hash",
-            params![entry.id,entry.format.to_string(),entry.native_id,entry.path.to_string_lossy(),entry.title,entry.cwd,entry.started_at,entry.bytes as i64,entry.status,entry.error,entry.summary,text,fingerprint,hash])?;
+            summary=excluded.summary,search_text=excluded.search_text,fingerprint=excluded.fingerprint,content_hash=excluded.content_hash
+            RETURNING row_id",
+            params![entry.id,entry.format.to_string(),entry.native_id,entry.path.to_string_lossy(),entry.title,entry.cwd,entry.started_at,entry.bytes as i64,entry.status,entry.error,entry.summary,transcript.text,fingerprint,hash,last,transcript.parent_id,transcript.is_subagent], |r| r.get(0))?;
+        transcript.store_suffix(tx, row_id, keep)?;
         tx.execute(
             "DELETE FROM sessions_fts WHERE rowid=(SELECT row_id FROM entries WHERE id=?1)",
             [&entry.id],
@@ -516,19 +561,35 @@ impl Catalog {
     }
 
     pub fn list(&self, format: Option<Format>, limit: usize) -> Result<Vec<Entry>> {
+        self.list_filtered(format, limit, &Filter::default())
+    }
+
+    pub fn list_filtered(
+        &self,
+        format: Option<Format>,
+        limit: usize,
+        filter: &Filter,
+    ) -> Result<Vec<Entry>> {
         let sql = format!(
-            "SELECT {COLUMNS} FROM entries e WHERE (?1 IS NULL OR e.format=?1) ORDER BY e.started_at DESC,e.id LIMIT ?2"
+            "SELECT {COLUMNS} FROM entries e WHERE {} ORDER BY e.last_activity_at DESC,e.id LIMIT ?5",
+            Filter::SQL
         );
         let mut statement = self.db.prepare(&sql)?;
         let rows = statement.query_map(
-            params![format.map(|f| f.to_string()), bounded_limit(limit)],
+            params![
+                format.map(|f| f.to_string()),
+                filter.since,
+                filter.until,
+                filter.project,
+                bounded_limit(limit)
+            ],
             row_entry,
         )?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn find(&self, query: &str, format: Option<Format>, limit: usize) -> Result<Vec<Entry>> {
-        self.find_impl(query, format, limit, false)
+        self.find_filtered(query, format, limit, false, &Filter::default())
     }
 
     pub fn find_titles(
@@ -537,15 +598,16 @@ impl Catalog {
         format: Option<Format>,
         limit: usize,
     ) -> Result<Vec<Entry>> {
-        self.find_impl(query, format, limit, true)
+        self.find_filtered(query, format, limit, true, &Filter::default())
     }
 
-    fn find_impl(
+    pub fn find_filtered(
         &self,
         query: &str,
         format: Option<Format>,
         limit: usize,
         titles_only: bool,
+        filter: &Filter,
     ) -> Result<Vec<Entry>> {
         let tokens: Vec<_> = query
             .split(|c: char| !c.is_alphanumeric())
@@ -561,19 +623,23 @@ impl Catalog {
             tokens.join(" AND ")
         };
         let sql = format!(
-            "SELECT {COLUMNS},snippet(sessions_fts,2,'[',']',' … ',28) FROM sessions_fts JOIN entries e ON e.row_id=sessions_fts.rowid WHERE sessions_fts MATCH ?1 AND e.status IN ('ok','unavailable') AND (?2 IS NULL OR e.format=?2) ORDER BY bm25(sessions_fts,0.0,4.0,1.0),e.started_at DESC,e.id LIMIT ?3"
+            "SELECT {COLUMNS},snippet(sessions_fts,2,'[',']',' … ',28) FROM sessions_fts JOIN entries e ON e.row_id=sessions_fts.rowid WHERE sessions_fts MATCH ?6 AND e.status IN ('ok','unavailable') AND {} ORDER BY bm25(sessions_fts,0.0,4.0,1.0),e.last_activity_at DESC,e.id LIMIT ?5",
+            Filter::SQL
         );
         let mut statement = self.db.prepare(&sql)?;
         let rows = statement.query_map(
             params![
-                expression,
                 format.map(|f| f.to_string()),
-                bounded_limit(limit)
+                filter.since,
+                filter.until,
+                filter.project,
+                bounded_limit(limit),
+                expression,
             ],
             |row| {
                 let mut entry = row_entry(row)?;
                 if !titles_only {
-                    let snippet: String = row.get(11)?;
+                    let snippet: String = row.get(14)?;
                     if !snippet.is_empty() {
                         entry.summary = snippet;
                     }
@@ -625,7 +691,7 @@ impl Catalog {
         );
         let mut statement = self.db.prepare(&sql)?;
         let rows = statement.query_map([format.map(|f| f.to_string())], |r| {
-            Ok((row_entry(r)?, r.get(11)?))
+            Ok((row_entry(r)?, r.get("content_hash")?))
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
@@ -655,13 +721,13 @@ impl Catalog {
             {
                 bail!("unsupported OpenCode session schema");
             }
-            tables.push(table);
+            tables.push((table, Self::lineage_columns(&columns, "parent_session_id")));
         }
         if tables.is_empty() {
             bail!("unsupported OpenCode database schema");
         }
         let mut ids = Vec::new();
-        for table in &tables {
+        for (table, lineage) in &tables {
             let legacy = *table == "session";
             let (messages, parts) = if legacy {
                 ("message", "part")
@@ -683,13 +749,14 @@ impl Catalog {
             {
                 bail!("unsupported OpenCode part schema");
             }
-            let filter = if legacy && tables.contains(&"session_v2") {
+            let filter = if legacy && tables.len() == 2 {
                 " WHERE NOT EXISTS(SELECT 1 FROM session_v2 v WHERE v.id=session.id)"
             } else {
                 ""
             };
             let sql = format!(
-                "SELECT id,COALESCE(title,''),directory,time_created,time_updated FROM {table}{filter} ORDER BY id"
+                "SELECT id,COALESCE(title,''),directory,time_created,time_updated,{lineage}
+                 FROM {table}{filter} ORDER BY id"
             );
             let mut statement = source.prepare(&sql)?;
             let sessions = statement
@@ -700,10 +767,12 @@ impl Catalog {
                         r.get::<_, String>(2)?,
                         r.get::<_, i64>(3)?,
                         r.get::<_, i64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<bool>>(6)?,
                     ))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            for (native_id, title, cwd, created, updated) in sessions {
+            for (native_id, title, cwd, created, updated, parent_id, is_subagent) in sessions {
                 let id = entry_id(Format::Opencode, path, &native_id);
                 ids.push(id.clone());
                 // Count/update aggregates catch body appends/edits even when session timestamps lag.
@@ -714,7 +783,7 @@ impl Catalog {
                     source.query_row(&format!("SELECT count(*),COALESCE(max(time_updated),0) FROM {parts} WHERE session_id=?1"), [&native_id], |r| Ok((r.get(0)?,r.get(1)?)))?
                 };
                 let state = format!(
-                    "{table}|{title}|{cwd}|{created}|{updated}|{message_state:?}|{part_state:?}"
+                    "{table}|{title}|{cwd}|{created}|{updated}|{message_state:?}|{part_state:?}|{parent_id:?}|{is_subagent:?}"
                 );
                 let old: Option<(String, String)> = self
                     .db
@@ -739,7 +808,11 @@ impl Catalog {
                     !part_columns.is_empty(),
                 );
                 match extraction {
-                    Ok((text, bytes)) => {
+                    Ok((mut transcript, bytes)) => {
+                        let latest = updated.max(message_state.1).max(part_state.1);
+                        transcript.observe(&iso_millis(latest));
+                        transcript.is_subagent = is_subagent.unwrap_or(parent_id.is_some());
+                        transcript.parent_id = parent_id;
                         let entry = Entry {
                             id: id.clone(),
                             format: Format::Opencode,
@@ -748,13 +821,21 @@ impl Catalog {
                             title,
                             cwd,
                             started_at: iso_millis(created),
+                            last_activity_at: String::new(),
+                            parent_id: None,
+                            is_subagent: false,
                             bytes,
                             status: "ok".into(),
                             error: None,
-                            summary: bounded(&text, 600),
+                            summary: bounded(&transcript.text, 600),
                             semantic_match: None,
                         };
-                        self.store(&entry, &text, &state, &content_hash(&entry.title, &text))?;
+                        self.store(
+                            &entry,
+                            &transcript,
+                            &state,
+                            &content_hash(&entry.title, &transcript.text),
+                        )?;
                     }
                     Err(_) => {
                         report.errors += 1;
@@ -769,13 +850,29 @@ impl Catalog {
                         entry.title = title;
                         entry.cwd = cwd;
                         entry.started_at = iso_millis(created);
-                        self.store(&entry, "", &state, "")?;
+                        self.store(&entry, &Transcript::default(), &state, "")?;
                     }
                 }
                 self.link_root(Format::Opencode, root, &id)?;
             }
         }
         Ok(ids)
+    }
+
+    // Older databases omit lineage, and Omnigent stores native IDs as blobs.
+    fn lineage_columns(columns: &BTreeSet<String>, parent_column: &str) -> String {
+        let parent = [parent_column, "parent_id"]
+            .into_iter()
+            .find(|name| columns.contains(*name))
+            .unwrap_or("NULL");
+        let flag = if columns.contains("is_subagent") {
+            "is_subagent"
+        } else {
+            "NULL"
+        };
+        format!(
+            "NULLIF(CASE typeof({parent}) WHEN 'blob' THEN lower(hex({parent})) ELSE {parent} END,''), {flag}"
+        )
     }
 
     fn scan_antigravity(
@@ -811,18 +908,31 @@ impl Catalog {
             .all(|c| fts_cols.contains(*c));
         let mut fts_counts = HashMap::<String, i64>::new();
         if has_fts {
-            let mut stmt = source
-                .prepare("SELECT conversation_id, count(*) FROM conversations_fts GROUP BY conversation_id")?;
+            let mut stmt = source.prepare(
+                "SELECT conversation_id, count(*) FROM conversations_fts GROUP BY conversation_id",
+            )?;
             for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
                 let (cid, count) = row?;
                 fts_counts.insert(cid, count);
             }
         }
-        let mut stmt = source.prepare(
+        let start = [
+            "start_time",
+            "creation_time",
+            "created_time",
+            "created_at",
+            "started_at",
+        ]
+        .into_iter()
+        .find(|name| summary_cols.contains(*name))
+        .unwrap_or("NULL");
+        let lineage = Self::lineage_columns(&summary_cols, "parent_conversation_id");
+        let mut stmt = source.prepare(&format!(
             "SELECT conversation_id, COALESCE(title,''), COALESCE(preview,''), step_count,
-             COALESCE(CAST(last_modified_time AS TEXT),''), COALESCE(workspace_uris,'')
-             FROM conversation_summaries ORDER BY conversation_id",
-        )?;
+             COALESCE(CAST(last_modified_time AS TEXT),''), COALESCE(workspace_uris,''),
+             COALESCE(CAST({start} AS TEXT),''), {lineage}
+             FROM conversation_summaries ORDER BY conversation_id"
+        ))?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -832,11 +942,25 @@ impl Catalog {
                     r.get::<_, i64>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<bool>>(8)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut ids = Vec::with_capacity(rows.len());
-        for (native_id, raw_title, preview, step_count, last_modified, workspace_uris) in rows {
+        for (
+            native_id,
+            raw_title,
+            preview,
+            step_count,
+            last_modified,
+            workspace_uris,
+            start,
+            parent_id,
+            is_subagent,
+        ) in rows
+        {
             if native_id.is_empty() {
                 continue;
             }
@@ -844,7 +968,8 @@ impl Catalog {
             ids.push(id.clone());
             let fts_count = fts_counts.get(&native_id).copied().unwrap_or(0);
             let state = format!(
-                "agy|{step_count}|{last_modified}|{raw_title}|{workspace_uris}|{fts_count}"
+                "agy|{step_count}|{last_modified}|{raw_title}|{workspace_uris}|{fts_count}|{start}|{parent_id:?}|{is_subagent:?}|{}",
+                blake3::hash(preview.as_bytes())
             );
             let old: Option<(String, String)> = self
                 .db
@@ -860,28 +985,29 @@ impl Catalog {
                 continue;
             }
             report.scanned += 1;
-            let mut text = String::new();
+            let mut transcript = Transcript::default();
+            transcript.observe(&normalize_timestamp(&last_modified));
+            transcript.parent_id = parent_id;
+            transcript.is_subagent = is_subagent.unwrap_or(false);
             if has_fts && fts_count > 0 {
                 let mut fts_stmt = source.prepare_cached(
                     "SELECT COALESCE(user_body,''), COALESCE(agent_body,'')
                      FROM conversations_fts WHERE conversation_id=?1 ORDER BY chunk_index",
                 )?;
-                let chunks = fts_stmt.query_map([&native_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
-                for chunk in chunks {
-                    let (user_body, agent_body) = chunk?;
-                    if !user_body.trim().is_empty() {
-                        append_text(&mut text, &user_body);
-                    }
-                    if !agent_body.trim().is_empty() {
-                        append_text(&mut text, &agent_body);
+                let mut chunks = fts_stmt.query([&native_id])?;
+                while let Some(chunk) = chunks.next()? {
+                    for (index, role) in [(0, "user"), (1, "assistant")] {
+                        let body = chunk.get_ref(index)?.as_str()?;
+                        if !body.trim().is_empty() {
+                            transcript.message(role, |text| append_text(text, body));
+                        }
                     }
                 }
             }
-            if text.is_empty() && !preview.trim().is_empty() {
-                append_text(&mut text, &preview);
+            if transcript.text.is_empty() && !preview.trim().is_empty() {
+                transcript.message("unknown", |text| append_text(text, &preview));
             }
+            let text = &transcript.text;
             let title = if !raw_title.trim().is_empty() {
                 raw_title
             } else if !preview.trim().is_empty() {
@@ -895,7 +1021,7 @@ impl Catalog {
                 )
             };
             let cwd = antigravity_cwd(&workspace_uris);
-            let started_at = normalize_timestamp(&last_modified);
+            let started_at = normalize_timestamp(&start);
             let bytes = text.len() as u64;
             let entry = Entry {
                 id: id.clone(),
@@ -905,13 +1031,21 @@ impl Catalog {
                 title,
                 cwd,
                 started_at,
+                last_activity_at: String::new(),
+                parent_id: None,
+                is_subagent: false,
                 bytes,
                 status: "ok".into(),
                 error: None,
-                summary: bounded(&text, 600),
+                summary: bounded(text, 600),
                 semantic_match: None,
             };
-            self.store(&entry, &text, &state, &content_hash(&entry.title, &text))?;
+            self.store(
+                &entry,
+                &transcript,
+                &state,
+                &content_hash(&entry.title, text),
+            )?;
             self.link_root(Format::Antigravity, root, &id)?;
         }
         Ok(ids)
@@ -944,21 +1078,31 @@ impl Catalog {
         {
             bail!("unsupported Omnigent conversation_items schema");
         }
-        let mut msg_states = HashMap::<Vec<u8>, (i64, i64)>::new();
+        // Count only visible messages, but include all item timestamps in activity.
+        let has_created = item_cols.contains("created_at");
+        let item_time = match (has_created, item_cols.contains("updated_at")) {
+            (true, true) => "max(COALESCE(max(created_at),0), COALESCE(max(updated_at),0))",
+            (true, false) => "COALESCE(max(created_at),0)",
+            (false, true) => "COALESCE(max(updated_at),0)",
+            (false, false) => "0",
+        };
+        let mut msg_states = HashMap::<Vec<u8>, (i64, i64, i64)>::new();
         {
-            let mut stmt = source.prepare(
-                "SELECT conversation_id, count(*), COALESCE(max(position), 0)
-                 FROM conversation_items WHERE type=1 GROUP BY conversation_id",
-            )?;
+            let mut stmt = source.prepare(&format!(
+                "SELECT conversation_id, count(*) FILTER (WHERE type=1),
+                 COALESCE(max(position) FILTER (WHERE type=1), 0), {item_time}
+                 FROM conversation_items GROUP BY conversation_id"
+            ))?;
             for row in stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             })? {
-                let (cid, count, max_pos) = row?;
-                msg_states.insert(cid, (count, max_pos));
+                let (cid, count, max_pos, last_item) = row?;
+                msg_states.insert(cid, (count, max_pos, last_item));
             }
         }
         let mut workspaces = HashMap::<Vec<u8>, String>::new();
@@ -978,10 +1122,20 @@ impl Catalog {
                 workspaces.insert(cid, val);
             }
         }
-        let mut stmt = source.prepare(
-            "SELECT id, created_at, updated_at, COALESCE(title,'')
-             FROM conversations ORDER BY id",
-        )?;
+        let order = if has_created {
+            "position, created_at"
+        } else {
+            "position"
+        };
+        let mut item_stmt = source.prepare(&format!(
+            "SELECT data, COALESCE(search_text,'') FROM conversation_items
+             WHERE conversation_id=?1 AND type=1 ORDER BY {order}"
+        ))?;
+        let lineage = Self::lineage_columns(&conv_cols, "parent_conversation_id");
+        let mut stmt = source.prepare(&format!(
+            "SELECT id, created_at, updated_at, COALESCE(title,''), {lineage}
+             FROM conversations ORDER BY id"
+        ))?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -989,20 +1143,24 @@ impl Catalog {
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<bool>>(5)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut ids = Vec::with_capacity(rows.len());
-        for (raw_id, created_at, updated_at, raw_title) in rows {
+        for (raw_id, created_at, updated_at, raw_title, parent_id, is_subagent) in rows {
             if raw_id.is_empty() {
                 continue;
             }
             let native_id = hex_lower(&raw_id);
             let id = entry_id(Format::Omnigent, path, &native_id);
             ids.push(id.clone());
-            let (msg_count, max_pos) = msg_states.get(&raw_id).copied().unwrap_or((0, 0));
-            let cwd = workspaces.get(&raw_id).cloned().unwrap_or_default();
-            let state = format!("omnigent|{updated_at}|{raw_title}|{cwd}|{msg_count}|{max_pos}");
+            let (msg_count, max_pos, last_item) = msg_states.remove(&raw_id).unwrap_or_default();
+            let cwd = workspaces.remove(&raw_id).unwrap_or_default();
+            let state = format!(
+                "omnigent|{created_at}|{updated_at}|{raw_title}|{cwd}|{msg_count}|{max_pos}|{last_item}|{parent_id:?}|{is_subagent:?}"
+            );
             let old: Option<(String, String)> = self
                 .db
                 .query_row(
@@ -1017,26 +1175,32 @@ impl Catalog {
                 continue;
             }
             report.scanned += 1;
-            let mut text = String::new();
+            let mut transcript = Transcript::default();
+            transcript.observe(&iso_seconds(updated_at.max(last_item)));
+            transcript.parent_id = parent_id;
+            transcript.is_subagent = is_subagent.unwrap_or(false);
             if msg_count > 0 {
-                let mut item_stmt = source.prepare_cached(
-                    "SELECT data, COALESCE(search_text,'') FROM conversation_items
-                     WHERE conversation_id=?1 AND type=1 ORDER BY position, created_at",
-                )?;
-                let items = item_stmt.query_map([raw_id.as_slice()], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
-                for item in items {
-                    let (data, search_text) = item?;
-                    let before = text.len();
-                    if let Ok(value) = serde_json::from_str::<Value>(&data) {
-                        readable_content(&mut text, &value["content"]);
-                    }
-                    if text.len() == before && !search_text.trim().is_empty() {
-                        append_text(&mut text, &search_text);
-                    }
+                let mut items = item_stmt.query([raw_id.as_slice()])?;
+                while let Some(item) = items.next()? {
+                    let data = item.get_ref(0)?.as_str()?;
+                    let search_text = item.get_ref(1)?.as_str()?;
+                    let value = serde_json::from_str::<Value>(data).ok();
+                    let role = value
+                        .as_ref()
+                        .map(|v| string(v, "role"))
+                        .unwrap_or("unknown");
+                    transcript.message(role, |text| {
+                        let before = text.len();
+                        if let Some(value) = &value {
+                            readable_content(text, &value["content"]);
+                        }
+                        if text.len() == before && !search_text.trim().is_empty() {
+                            append_text(text, search_text);
+                        }
+                    });
                 }
             }
+            let text = &transcript.text;
             let title = if !raw_title.trim().is_empty() {
                 raw_title
             } else {
@@ -1056,13 +1220,21 @@ impl Catalog {
                 title,
                 cwd,
                 started_at: iso_seconds(created_at),
+                last_activity_at: String::new(),
+                parent_id: None,
+                is_subagent: false,
                 bytes,
                 status: "ok".into(),
                 error: None,
-                summary: bounded(&text, 600),
+                summary: bounded(text, 600),
                 semantic_match: None,
             };
-            self.store(&entry, &text, &state, &content_hash(&entry.title, &text))?;
+            self.store(
+                &entry,
+                &transcript,
+                &state,
+                &content_hash(&entry.title, text),
+            )?;
             self.link_root(Format::Omnigent, root, &id)?;
         }
         Ok(ids)
@@ -1080,6 +1252,9 @@ fn row_entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
         title: row.get(4)?,
         cwd: row.get(5)?,
         started_at: row.get(6)?,
+        last_activity_at: row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+        parent_id: row.get(12)?,
+        is_subagent: row.get(13)?,
         bytes: row.get::<_, i64>(7)?.max(0) as u64,
         status: row.get(8)?,
         error: row.get(9)?,
@@ -1249,6 +1424,9 @@ fn failed_entry(format: Format, path: &Path, id: String, bytes: u64, error: &str
             .into_owned(),
         cwd: String::new(),
         started_at: String::new(),
+        last_activity_at: String::new(),
+        parent_id: None,
+        is_subagent: false,
         bytes,
         status: "error".into(),
         error: Some(error.into()),
@@ -1280,7 +1458,12 @@ fn readable_content(output: &mut String, value: &Value) {
     }
 }
 
-fn extract_file(path: &Path, format: Format, id: String, bytes: u64) -> Result<(Entry, String)> {
+fn extract_file(
+    path: &Path,
+    format: Format,
+    id: String,
+    bytes: u64,
+) -> Result<(Entry, Transcript)> {
     if matches!(format, Format::Opencode) {
         return extract_export(path, id, bytes);
     }
@@ -1288,11 +1471,11 @@ fn extract_file(path: &Path, format: Format, id: String, bytes: u64) -> Result<(
     entry.status = "ok".into();
     entry.error = None;
     entry.title.clear();
-    let mut text = String::new();
+    let mut transcript = Transcript::default();
     let mut recognized = false;
     let mut title_slot = false;
-    let mut mirrored_text = String::new();
     let mut canonical_messages = false;
+    let mut claude_agent = None;
     let reader = BufReader::new(File::open(path).context("source cannot be opened")?);
     for (number, line) in reader.lines().enumerate() {
         let line = line.map_err(|_| anyhow!("source cannot be read at line {}", number + 1))?;
@@ -1305,6 +1488,7 @@ fn extract_file(path: &Path, format: Format, id: String, bytes: u64) -> Result<(
             bail!("non-object JSON record at line {}", number + 1);
         }
         let kind = string(&v, "type");
+        observe_timestamp(&mut transcript, &v["timestamp"]);
         match format {
             Format::Omp | Format::Pi => match kind {
                 "title" | "session_info" | "title_change" => {
@@ -1326,21 +1510,38 @@ fn extract_file(path: &Path, format: Format, id: String, bytes: u64) -> Result<(
                     entry.native_id = string(&v, "id").into();
                     entry.cwd = string(&v, "cwd").into();
                     entry.started_at = string(&v, "timestamp").into();
+                    // On message records parentId links entries within the same session.
+                    transcript.parent_id = [
+                        "parentSessionId",
+                        "parentSessionID",
+                        "parent_session_id",
+                        "parentId",
+                        "parentSession",
+                    ]
+                    .iter()
+                    .map(|key| string(&v, key))
+                    .find(|value| !value.is_empty())
+                    .map(|value| parent_session_id(value).into());
+                    transcript.is_subagent =
+                        transcript.parent_id.is_some() || v["isSubagent"] == true;
                     if entry.title.is_empty() {
                         entry.title = string(&v, "title").into();
                     }
                 }
                 "message" => {
-                    if let Some(message) = v.get("message")
-                        && matches!(string(message, "role"), "user" | "assistant")
-                    {
-                        readable_content(&mut text, &message["content"]);
+                    let message = &v["message"];
+                    observe_timestamp(&mut transcript, &message["timestamp"]);
+                    let role = string(message, "role");
+                    if matches!(role, "user" | "assistant") {
+                        transcript
+                            .message(role, |text| readable_content(text, &message["content"]));
                     }
                 }
                 _ => {}
             },
             Format::Codex => {
                 let payload = &v["payload"];
+                observe_timestamp(&mut transcript, &payload["timestamp"]);
                 if kind == "session_meta" {
                     recognized = true;
                     entry.native_id = string(payload, "id").into();
@@ -1348,6 +1549,14 @@ fn extract_file(path: &Path, format: Format, id: String, bytes: u64) -> Result<(
                     entry.started_at = string(payload, "timestamp").into();
                     if entry.started_at.is_empty() {
                         entry.started_at = string(&v, "timestamp").into();
+                    }
+                    let source = &payload["source"];
+                    let agent = &source["subagent"];
+                    transcript.is_subagent =
+                        source == "subagent" || agent.is_object() || agent.is_string();
+                    let parent = string(&agent["thread_spawn"], "parent_thread_id");
+                    if !parent.is_empty() {
+                        transcript.parent_id = Some(parent.into());
                     }
                 }
                 if kind == "event_msg" && string(payload, "type") == "thread_name_updated" {
@@ -1361,33 +1570,50 @@ fn extract_file(path: &Path, format: Format, id: String, bytes: u64) -> Result<(
                         entry.title = name.trim().into();
                     }
                 }
-                if kind == "response_item"
-                    && string(payload, "type") == "message"
-                    && matches!(string(payload, "role"), "user" | "assistant")
-                {
-                    canonical_messages = true;
-                    mirrored_text.clear();
-                    readable_content(&mut text, &payload["content"]);
-                }
-                // Legacy rollout JSONL has direct message records rather than response_item wrappers.
-                if kind == "message" && matches!(string(&v, "role"), "user" | "assistant") {
-                    recognized = true;
-                    canonical_messages = true;
-                    mirrored_text.clear();
-                    readable_content(&mut text, &v["content"]);
-                }
-                if !canonical_messages
-                    && kind == "event_msg"
-                    && matches!(string(payload, "type"), "user_message" | "agent_message")
-                {
-                    append_text(&mut mirrored_text, string(payload, "message"));
+                // Legacy rollouts have direct message records rather than response_item wrappers.
+                let message = match kind {
+                    "response_item" if string(payload, "type") == "message" => payload,
+                    "message" => &v,
+                    "event_msg" if !canonical_messages => {
+                        let role = match string(payload, "type") {
+                            "user_message" => "user",
+                            "agent_message" => "assistant",
+                            _ => continue,
+                        };
+                        transcript
+                            .message(role, |text| append_text(text, string(payload, "message")));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let role = string(message, "role");
+                if matches!(role, "user" | "assistant") {
+                    recognized |= kind == "message";
+                    if !canonical_messages {
+                        // Discard both the mirrored text and its role boundaries.
+                        transcript.clear_messages();
+                        canonical_messages = true;
+                    }
+                    transcript.message(role, |text| readable_content(text, &message["content"]));
                 }
             }
             Format::Claude => {
-                if !string(&v, "sessionId").is_empty() {
+                let session_id = string(&v, "sessionId");
+                if !session_id.is_empty() {
                     recognized = true;
-                    entry.native_id = string(&v, "sessionId").into();
+                    if entry.native_id != session_id {
+                        session_id.clone_into(&mut entry.native_id);
+                    }
                 }
+                let agent = string(&v, "agentId");
+                if claude_agent.is_none() && !agent.is_empty() {
+                    claude_agent = Some(agent.to_owned());
+                }
+                let parent = string(&v, "parentSessionId");
+                if transcript.parent_id.is_none() && !parent.is_empty() {
+                    transcript.parent_id = Some(parent.into());
+                }
+                transcript.is_subagent |= v["isSidechain"] == true;
                 if !string(&v, "cwd").is_empty() {
                     entry.cwd = string(&v, "cwd").into();
                 }
@@ -1399,16 +1625,16 @@ fn extract_file(path: &Path, format: Format, id: String, bytes: u64) -> Result<(
                 }
                 if matches!(kind, "user" | "assistant") {
                     let message = &v["message"];
-                    if matches!(string(message, "role"), "user" | "assistant") {
-                        readable_content(&mut text, &message["content"]);
+                    observe_timestamp(&mut transcript, &message["timestamp"]);
+                    let role = string(message, "role");
+                    if matches!(role, "user" | "assistant") {
+                        transcript
+                            .message(role, |text| readable_content(text, &message["content"]));
                     }
                 }
             }
             Format::Opencode | Format::Antigravity | Format::Omnigent => unreachable!(),
         }
-    }
-    if !canonical_messages && format == Format::Codex {
-        text = mirrored_text;
     }
     if !recognized {
         bail!("no supported native session header or identity");
@@ -1416,16 +1642,62 @@ fn extract_file(path: &Path, format: Format, id: String, bytes: u64) -> Result<(
     if entry.native_id.is_empty() {
         bail!("native session ID is missing");
     }
+    if format == Format::Claude {
+        transcript.is_subagent |= claude_agent.is_some()
+            || transcript.parent_id.is_some()
+            || path.parent().is_some_and(|dir| dir.ends_with("subagents"));
+        // Claude agent files normally carry the parent sessionId on every record.
+        if transcript.is_subagent
+            && transcript
+                .parent_id
+                .as_ref()
+                .is_none_or(|p| p == &entry.native_id)
+        {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&entry.id);
+            let agent = claude_agent
+                .as_deref()
+                .unwrap_or_else(|| stem.strip_prefix("agent-").unwrap_or(stem));
+            let child = format!("{}/agent-{agent}", entry.native_id);
+            transcript.parent_id = Some(std::mem::replace(&mut entry.native_id, child));
+        }
+    }
     if entry.title.is_empty() {
         entry.title = bounded(
-            text.lines()
+            transcript
+                .text
+                .lines()
                 .find(|line| !line.trim().is_empty())
                 .unwrap_or("Untitled session"),
             200,
         );
     }
-    entry.summary = bounded(&text, 600);
-    Ok((entry, text))
+    entry.summary = bounded(&transcript.text, 600);
+    Ok((entry, transcript))
+}
+
+fn observe_timestamp(transcript: &mut Transcript, timestamp: &Value) {
+    if let Some(stamp) = timestamp.as_str() {
+        transcript.observe(stamp);
+    } else if let Some(millis) = timestamp.as_i64() {
+        transcript.observe(&iso_millis(millis));
+    }
+}
+
+fn parent_session_id(value: &str) -> &str {
+    // Pi's parentSession can be a path to <timestamp>_<id>.jsonl.
+    let Some(name) = Path::new(value).file_name().and_then(|s| s.to_str()) else {
+        return value;
+    };
+    let Some(stem) = name.strip_suffix(".jsonl") else {
+        return name;
+    };
+    match stem.split_once('_') {
+        Some((stamp, id)) if stamp.ends_with('Z') && !id.is_empty() => id,
+        _ => stem,
+    }
 }
 
 fn is_export_candidate(path: &Path) -> bool {
@@ -1450,7 +1722,7 @@ fn is_export_candidate(path: &Path) -> bool {
     })
 }
 
-fn extract_export(path: &Path, id: String, bytes: u64) -> Result<(Entry, String)> {
+fn extract_export(path: &Path, id: String, bytes: u64) -> Result<(Entry, Transcript)> {
     let v: Value = serde_json::from_reader(BufReader::new(File::open(path)?))
         .map_err(|_| anyhow!("invalid OpenCode exported JSON"))?;
     let info = v
@@ -1465,9 +1737,19 @@ fn extract_export(path: &Path, id: String, bytes: u64) -> Result<(Entry, String)
         .get("messages")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("OpenCode export has no messages array"))?;
-    let mut text = String::new();
+    let mut transcript = Transcript::default();
+    let parent = string(info, "parentID");
+    if !parent.is_empty() {
+        transcript.parent_id = Some(parent.into());
+        transcript.is_subagent = true;
+    }
+    observe_timestamp(&mut transcript, &info["time"]["created"]);
+    observe_timestamp(&mut transcript, &info["time"]["updated"]);
     for message in messages {
         let info = message.get("info").unwrap_or(message);
+        for key in ["created", "completed", "updated"] {
+            observe_timestamp(&mut transcript, &info["time"][key]);
+        }
         let role = info
             .get("role")
             .or_else(|| info.get("type"))
@@ -1476,19 +1758,22 @@ fn extract_export(path: &Path, id: String, bytes: u64) -> Result<(Entry, String)
         if !matches!(role, "user" | "assistant") {
             continue;
         }
-        if let Some(parts) = message.get("parts") {
-            readable_content(&mut text, parts);
-        } else {
-            readable_content(&mut text, &info["content"]);
-            append_text(&mut text, string(info, "text"));
-        }
+        transcript.message(role, |text| {
+            if let Some(parts) = message.get("parts") {
+                readable_content(text, parts);
+            } else {
+                readable_content(text, &info["content"]);
+                append_text(text, string(info, "text"));
+            }
+        });
     }
     let created = info
         .pointer("/time/created")
         .and_then(Value::as_i64)
-        .unwrap_or(0);
+        .map(iso_millis)
+        .unwrap_or_default();
     let title = if string(info, "title").is_empty() {
-        bounded(&text, 200)
+        bounded(&transcript.text, 200)
     } else {
         string(info, "title").into()
     };
@@ -1499,14 +1784,17 @@ fn extract_export(path: &Path, id: String, bytes: u64) -> Result<(Entry, String)
         path: path.to_path_buf(),
         title,
         cwd: string(info, "directory").into(),
-        started_at: iso_millis(created),
+        started_at: created,
+        last_activity_at: String::new(),
+        parent_id: None,
+        is_subagent: false,
         bytes,
         status: "ok".into(),
         error: None,
-        summary: bounded(&text, 600),
+        summary: bounded(&transcript.text, 600),
         semantic_match: None,
     };
-    Ok((entry, text))
+    Ok((entry, transcript))
 }
 
 fn table_columns(source: &Connection, table: &str) -> Result<BTreeSet<String>> {
@@ -1564,7 +1852,7 @@ fn opencode_text(
     id: &str,
     legacy: bool,
     has_parts: bool,
-) -> Result<(String, u64)> {
+) -> Result<(Transcript, u64)> {
     let role_expr = if legacy {
         "json_extract(data,'$.role')"
     } else {
@@ -1574,41 +1862,46 @@ fn opencode_text(
     let mut statement = source.prepare(&format!(
         "SELECT id,{role_expr},data FROM {messages} WHERE session_id=?1 ORDER BY {order}"
     ))?;
+    let mut part_statement = if has_parts {
+        let part_order = if legacy { "time_created,id" } else { "ordinal" };
+        let part_type = if legacy {
+            "json_extract(data,'$.type')"
+        } else {
+            "type"
+        };
+        Some(source.prepare(&format!(
+            "SELECT data,{part_type} FROM {parts} WHERE session_id=?1 AND message_id=?2 ORDER BY {part_order}"
+        ))?)
+    } else {
+        None
+    };
     let mut rows = statement.query([id])?;
-    let mut text = String::new();
+    let mut transcript = Transcript::default();
     let mut bytes = 0u64;
     while let Some(row) = rows.next()? {
-        let message_id: String = row.get(0)?;
-        let role: Option<String> = row.get(1)?;
-        if !matches!(role.as_deref(), Some("user" | "assistant")) {
+        let Some(role @ ("user" | "assistant")) = row.get_ref(1)?.as_str_or_null()? else {
             continue;
-        }
-        let raw: String = row.get(2)?;
+        };
+        let raw = row.get_ref(2)?.as_str()?;
         bytes += raw.len() as u64;
-        let value: Value = serde_json::from_str(&raw)?;
-        append_text(&mut text, string(&value, "text"));
-        readable_content(&mut text, &value["content"]);
-        if has_parts {
-            let part_order = if legacy { "time_created,id" } else { "ordinal" };
-            let part_type = if legacy {
-                "json_extract(data,'$.type')"
-            } else {
-                "type"
-            };
-            let mut part_statement=source.prepare(&format!("SELECT data,{part_type} FROM {parts} WHERE session_id=?1 AND message_id=?2 ORDER BY {part_order}"))?;
-            let raw_parts = part_statement.query_map(params![id, message_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            })?;
-            for raw in raw_parts {
-                let (raw, kind) = raw?;
-                bytes += raw.len() as u64;
-                if kind.as_deref() != Some("text") {
-                    continue;
+        let value: Value = serde_json::from_str(raw)?;
+        transcript.message(role, |text| -> Result<()> {
+            append_text(text, string(&value, "text"));
+            readable_content(text, &value["content"]);
+            if let Some(statement) = &mut part_statement {
+                let message_id = row.get_ref(0)?.as_str()?;
+                let mut parts = statement.query(params![id, message_id])?;
+                while let Some(part) = parts.next()? {
+                    let raw = part.get_ref(0)?.as_str()?;
+                    bytes += raw.len() as u64;
+                    if part.get_ref(1)?.as_str_or_null()? == Some("text") {
+                        let value: Value = serde_json::from_str(raw)?;
+                        append_text(text, string(&value, "text"));
+                    }
                 }
-                let value: Value = serde_json::from_str(&raw)?;
-                append_text(&mut text, string(&value, "text"));
             }
-        }
+            Ok(())
+        })?;
     }
-    Ok((text, bytes))
+    Ok((transcript, bytes))
 }

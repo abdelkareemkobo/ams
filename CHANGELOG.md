@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Filter `ls` and `find` by recent activity and project, group mirrored sessions with `activity`, and read role-filtered excerpts or incremental `changes` without a model. Catalog schema 5 requires a one-time rescan.
+
 - Upgrade `model2vec-rs` to `0.6.0` with native `int8` table support and default to `minishlab/blink-multilingual-64M-int8` (64 MB int8, 100+ languages including Arabic and English).
 - Upgrade hybrid retrieval (schema 4): Porter stemming in `semantic_chunks_fts`, expanded English stopwords, bounded `semantic_weight` (`[0.25, 0.75]`), RRF + score-normalized fusion, title-cosine body enrichment, and multi-chunk + whole-session `sessions_fts` BM25 fusion.
 - Cache picker search results in a private per-session temp file (`AMS_PICKER_CACHE`) so preview cursor moves avoid reloading the model or re-running search, and validate empty semantic queries without loading weights.

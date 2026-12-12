@@ -20,6 +20,7 @@ pub fn select(
     semantic: bool,
     model: &str,
     format: Option<Format>,
+    filter: &str,
 ) -> Result<Option<Selection>> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         bail!("interactive picker needs a terminal; use ams find --json for scripts");
@@ -36,6 +37,7 @@ pub fn select(
     // Run once before opening fzf so a missing index/model remains an actionable
     // error instead of an apparently empty interactive search.
     let initial = helper_command(&executable, db_path, query, semantic, model, format)
+        .env("AMS_PICKER_FILTER", filter)
         .env("COLUMNS", list_columns(columns).to_string())
         .env("AMS_PICKER_CACHE", cache.path())
         .stdin(Stdio::null())
@@ -100,6 +102,7 @@ pub fn select(
         .env("AMS_PICKER_DB", db_path)
         .env("AMS_PICKER_CACHE", cache.path())
         .env("AMS_PICKER_MODEL", model)
+        .env("AMS_PICKER_FILTER", filter)
         .env(
             "AMS_PICKER_FORMAT",
             format.map(|f| f.to_string()).unwrap_or_default(),
